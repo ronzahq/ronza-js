@@ -11,7 +11,7 @@ const scriptOrigin = process.env.NEXT_PUBLIC_RONZA_SCRIPT_ORIGIN || undefined;
 /** What this site tells the agent. Outside the component, so it is one object, though the widget compares by value anyway. */
 const pageContext = { plan: 'Pro', product: 'Mugs' };
 
-/** The signed-in visitor's token from your server (sdk/recipes), or `null` when nobody is signed in. */
+/** The signed-in visitor's token from your server (see recipes/), or `null` when nobody is signed in. */
 async function getToken(): Promise<string | null> {
     return (await (await fetch(tokenUrl)).text()) || null;
 }

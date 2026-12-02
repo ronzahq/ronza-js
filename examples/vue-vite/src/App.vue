@@ -10,7 +10,7 @@ const scriptOrigin = import.meta.env.VITE_RONZA_SCRIPT_ORIGIN || undefined;
 const ronza = shallowRef<RonzaClient | null>(null);
 const lastEvent = ref('none yet');
 
-/** The signed-in visitor's token from your server (sdk/recipes): empty when nobody is signed in. */
+/** The signed-in visitor's token from your server (see recipes/): empty when nobody is signed in. */
 async function fetchVisitorToken(): Promise<string> {
     return (await fetch(tokenUrl)).text();
 }

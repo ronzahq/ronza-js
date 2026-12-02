@@ -10,7 +10,7 @@ declare const RONZA_SCRIPT_ORIGIN: string | undefined;
 export const ronzaSettings = {
     /** The agent's public key, `pk_...`, from its install page in Ronza Chat. */
     agentKey: RONZA_AGENT_KEY,
-    /** Your server's route that answers an identity token for the signed-in user (sdk/recipes). */
+    /** Your server's route that answers an identity token for the signed-in user (see recipes/). */
     tokenUrl: RONZA_TOKEN_URL,
     /** Where the chat's script comes from. Left undefined: https://cdn.ronza.ai. */
     scriptOrigin: RONZA_SCRIPT_ORIGIN,

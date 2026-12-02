@@ -82,12 +82,12 @@ export function dependenciesLeavingRoot(root: string): string[] {
     return offenders;
 }
 
-describe('sdk/ stands on its own', () => {
-    it('imports nothing from the platform, and no relative path leaves sdk/', () => {
+describe('this repository stands on its own', () => {
+    it('imports nothing from the platform, and no relative path leaves this folder', () => {
         expect(importsLeavingRoot(sdkRoot)).toEqual([]);
     });
 
-    it('extends no tsconfig outside sdk/', () => {
+    it('extends no tsconfig outside this folder', () => {
         expect(tsconfigsLeavingRoot(sdkRoot)).toEqual([]);
     });
 
@@ -97,13 +97,13 @@ describe('sdk/ stands on its own', () => {
 
     it('@ronza.ai/web has no runtime dependency at all', () => {
         const web = manifests(sdkRoot).find(({ manifest }) => manifest.name === '@ronza.ai/web');
-        expect(web, 'sdk/web/package.json').toBeDefined();
+        expect(web, 'web/package.json').toBeDefined();
         expect(web?.manifest.dependencies ?? {}).toEqual({});
         expect(web?.manifest.peerDependencies ?? {}).toEqual({});
         expect(web?.manifest.optionalDependencies ?? {}).toEqual({});
     });
 
-    it('every package ships the same MIT license as sdk/LICENSE', () => {
+    it('every package ships the same MIT license as the root LICENSE', () => {
         const license = readFileSync(path.join(sdkRoot, 'LICENSE'), 'utf8');
         expect(license).toMatch(/^MIT License\n\nCopyright \(c\) 2026 Ronza\n/);
         for (const { file } of manifests(sdkRoot)) {
@@ -123,7 +123,7 @@ describe('the fence catches what it is for', () => {
     }
 
     plant('pkg/src/platform.ts', `import { thing } from '${PLATFORM_SCOPE}core';\n`);
-    // Written in two parts, so this file's own text is not read as an import that climbs out of sdk/.
+    // Written in two parts, so this file's own text is not read as an import that climbs out of this folder.
     plant('pkg/src/climbs.ts', "export { other } from " + "'../../../packages/core/src/index.ts';\n");
     plant('pkg/src/fine.ts', "import { sibling } from './sibling.ts';\nimport React from 'react';\n");
     plant('pkg/src/dynamic.ts', `const lazy = () => import('${PLATFORM_SCOPE}secrets');\n`);

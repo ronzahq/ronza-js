@@ -30,7 +30,7 @@ export class RonzaService {
         await loading;
     }
 
-    /** The signed-in visitor's token from your server (sdk/recipes): empty when nobody is signed in. */
+    /** The signed-in visitor's token from your server (see recipes/): empty when nobody is signed in. */
     private async fetchVisitorToken(): Promise<string> {
         return (await fetch(ronzaSettings.tokenUrl)).text();
     }
