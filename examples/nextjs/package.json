@@ -1,0 +1,25 @@
+{
+    "name": "ronza-example-nextjs",
+    "version": "0.0.0",
+    "private": true,
+    "description": "The Ronza agent in a Next.js app (App Router), with @ronza.ai/react in a client component under a server layout.",
+    "license": "MIT",
+    "scripts": {
+        "dev": "next dev",
+        "build": "next build",
+        "start": "next start",
+        "typecheck": "next typegen && tsc --noEmit"
+    },
+    "dependencies": {
+        "@ronza.ai/react": "workspace:*",
+        "next": "16.4.6",
+        "react": "19.3.1",
+        "react-dom": "19.3.1"
+    },
+    "devDependencies": {
+        "@types/node": "22.20.0",
+        "@types/react": "19.3.0",
+        "@types/react-dom": "19.3.0",
+        "typescript": "5.9.3"
+    }
+}

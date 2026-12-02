@@ -1,0 +1,59 @@
+{
+    "name": "@ronza.ai/web",
+    "version": "0.1.0",
+    "description": "Load the Ronza chat agent on any web page, with typed commands and events. A thin layer over the script on cdn.ronza.ai.",
+    "keywords": [
+        "ronza",
+        "chat",
+        "widget",
+        "agent"
+    ],
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/ronzahq/ronza-js.git",
+        "directory": "web"
+    },
+    "homepage": "https://ronza.ai/docs/install",
+    "type": "module",
+    "main": "./dist/index.cjs",
+    "module": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+        ".": {
+            "import": {
+                "types": "./dist/index.d.ts",
+                "default": "./dist/index.js"
+            },
+            "require": {
+                "types": "./dist/index.d.cts",
+                "default": "./dist/index.cjs"
+            }
+        },
+        "./package.json": "./package.json"
+    },
+    "files": [
+        "dist",
+        "README.md",
+        "LICENSE"
+    ],
+    "sideEffects": false,
+    "publishConfig": {
+        "access": "public"
+    },
+    "engines": {
+        "node": ">=18"
+    },
+    "scripts": {
+        "build": "vite build && tsc -p tsconfig.build.json && node -e \"require('fs').copyFileSync('dist/index.d.ts','dist/index.d.cts')\"",
+        "test": "vitest run",
+        "typecheck": "tsc --noEmit -p tsconfig.json"
+    },
+    "devDependencies": {
+        "@types/node": "^22.0.0",
+        "jsdom": "^25.0.1",
+        "typescript": "^5.7.3",
+        "vite": "^6.0.11",
+        "vitest": "^2.0.0"
+    }
+}

@@ -1,0 +1,8 @@
+packages:
+    - "web"
+    - "react"
+    - "recipes"
+    - "examples/*"
+    # The Angular example installs on its own (examples/angular/pnpm-lock.yaml): its build tools would otherwise
+    # change which versions the other packages resolve.
+    - "!examples/angular"

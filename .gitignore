@@ -1,0 +1,4 @@
+# This folder is the root of the public repository, so it carries its own ignore rules.
+node_modules
+dist
+*.tgz

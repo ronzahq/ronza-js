@@ -1,0 +1,26 @@
+{
+    "name": "ronza-example-vue-vite",
+    "version": "0.0.0",
+    "private": true,
+    "description": "The Ronza agent in a Vue app built with Vite, with @ronza.ai/web.",
+    "license": "MIT",
+    "type": "module",
+    "scripts": {
+        "dev": "vite",
+        "build": "vue-tsc -b && vite build",
+        "preview": "vite preview",
+        "typecheck": "vue-tsc -b"
+    },
+    "dependencies": {
+        "@ronza.ai/web": "workspace:*",
+        "vue": "3.5.45"
+    },
+    "devDependencies": {
+        "@types/node": "22.20.0",
+        "@vitejs/plugin-vue": "6.0.11",
+        "@vue/tsconfig": "0.9.1",
+        "typescript": "5.9.3",
+        "vite": "6.4.3",
+        "vue-tsc": "3.3.14"
+    }
+}

@@ -1,0 +1,16 @@
+{
+    // Only the declarations: vite writes the JavaScript (ESM and CommonJS), tsc writes dist/index.d.ts.
+    // The tests are left out of the published types.
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "noEmit": false,
+        "declaration": true,
+        "emitDeclarationOnly": true,
+        "outDir": "dist",
+        "rootDir": "src",
+        "types": [],
+        "paths": {}
+    },
+    "include": ["src"],
+    "exclude": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/**/*.test-support.ts"]
+}
