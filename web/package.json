@@ -1,6 +1,6 @@
 {
     "name": "@ronza.ai/web",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Load the Ronza chat agent on any web page, with typed commands and events. A thin layer over the script on cdn.ronza.ai.",
     "keywords": [
         "ronza",

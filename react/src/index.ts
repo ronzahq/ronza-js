@@ -4,6 +4,13 @@
  */
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { getRonza, loadRonza } from '@ronza.ai/web';
+
+/**
+ * The page's client as soon as `<RonzaWidget />` has started loading the chat, before it is ready; `null` before
+ * that and on a server. `useRonza()` stays `null` for a chat that never starts, so this is how to reach one:
+ * `getRonza()?.debug()` prints the install checklist, and `getRonza()?.on('error', ...)` hears why it failed.
+ */
+export { getRonza };
 import type { LoadRonzaOptions, PageContextFields, PageContextValue, RonzaClient, RonzaEventDetails } from '@ronza.ai/web';
 
 export type {

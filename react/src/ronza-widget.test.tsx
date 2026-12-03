@@ -1,7 +1,8 @@
 import { StrictMode } from 'react';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { arriveFakeLoader, type FakeLoader } from './fake-loader.test-support.ts';
+import type { RonzaEventDetails } from './index.ts';
 
 type ReactModule = typeof import('./index.ts');
 
@@ -103,6 +104,20 @@ describe('<RonzaWidget />', () => {
         await waitFor(() => expect(scriptCount()).toBe(1));
         const loader = arriveFakeLoader();
         act(() => loader.emit('error', { code, message: 'refused' }));
+        await act(async () => { await Promise.resolve(); });
+        expect(getToken).toHaveBeenCalledTimes(1);
+        expect(commandsOf(loader, 'identify')).toEqual([]);
+    });
+
+    // The install codes arrive as `reason` on a `boot_failed`: a token refused at start (`identity_token_refused`)
+    // is a setup error, so it is not retried with a new token either.
+    it.each(['agent_not_found', 'website_not_allowed', 'identity_token_refused', 'frame_blocked'])('does not ask for a token on boot_failed with the reason %s', async (reason) => {
+        const { RonzaWidget } = await freshModule();
+        const getToken = vi.fn().mockResolvedValue('token-1');
+        render(<RonzaWidget agentKey="pk_abc123" getToken={getToken} />);
+        await waitFor(() => expect(scriptCount()).toBe(1));
+        const loader = arriveFakeLoader();
+        act(() => loader.emit('error', { code: 'boot_failed', message: 'refused', reason }));
         await act(async () => { await Promise.resolve(); });
         expect(getToken).toHaveBeenCalledTimes(1);
         expect(commandsOf(loader, 'identify')).toEqual([]);
@@ -331,5 +346,46 @@ describe('useRonza', () => {
         const loader = arriveFakeLoader();
         act(() => loader.emit('ready', { agentKey: 'pk_abc123' }));
         await waitFor(() => expect((seen as { agentKey?: string } | null)?.agentKey).toBe('pk_abc123'));
+    });
+});
+
+describe('when the chat does not appear', () => {
+    it('useRonza()?.debug() sends the loader the debug command', async () => {
+        const { RonzaWidget, useRonza } = await freshModule();
+        let client: ReturnType<ReactModule['useRonza']> = null;
+        function Probe() {
+            client = useRonza();
+            return null;
+        }
+        render(<><RonzaWidget agentKey="pk_abc123" /><Probe /></>);
+        const loader = arriveFakeLoader();
+        act(() => loader.emit('ready', { agentKey: 'pk_abc123' }));
+        await waitFor(() => expect(client).not.toBeNull());
+        (client as ReturnType<ReactModule['useRonza']>)?.debug();
+        expect(commandsOf(loader, 'debug')).toEqual([['debug']]);
+    });
+
+    it('getRonza()?.debug() works before the chat is ready, when useRonza() is still null', async () => {
+        const { RonzaWidget, getRonza } = await freshModule();
+        render(<RonzaWidget agentKey="pk_abc123" />);
+        await waitFor(() => expect(getRonza()).not.toBeNull());
+        getRonza()?.debug();
+        const loader = arriveFakeLoader();
+        expect(commandsOf(loader, 'debug')).toEqual([['debug']]);
+    });
+
+    it('getRonza()?.on hears a chat that could not start, with its reason', async () => {
+        const { RonzaWidget, getRonza } = await freshModule();
+        render(<RonzaWidget agentKey="pk_abc123" />);
+        await waitFor(() => expect(getRonza()).not.toBeNull());
+        const listener = vi.fn();
+        getRonza()?.on('error', listener);
+        const loader = arriveFakeLoader();
+        act(() => loader.emit('error', { code: 'boot_failed', message: 'agent not found', reason: 'agent_not_found' }));
+        expect(listener).toHaveBeenCalledWith({ code: 'boot_failed', message: 'agent not found', reason: 'agent_not_found' });
+    });
+
+    it('types the error detail with an optional reason', () => {
+        expectTypeOf<RonzaEventDetails['error']>().toEqualTypeOf<{ code: string; message: string; reason?: string }>();
     });
 });

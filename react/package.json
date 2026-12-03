@@ -1,6 +1,6 @@
 {
     "name": "@ronza.ai/react",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "The Ronza chat agent in a React app: <RonzaWidget /> and useRonza(). Built on @ronza.ai/web.",
     "keywords": [
         "ronza",
@@ -10,7 +10,7 @@
         "react"
     ],
     "license": "MIT",
-    "//": "Publish with pnpm (pnpm pack, then npm publish of that tarball, or pnpm publish): only pnpm turns workspace:^ into ^0.1.0; prepublishOnly (scripts/refuse-npm-publish.cjs) refuses a plain npm publish of this folder.",
+    "//": "Publish with pnpm (pnpm pack, then npm publish of that tarball, or pnpm publish): only pnpm turns workspace:^ into a caret range of the web package's version (^0.2.0); prepublishOnly (scripts/refuse-npm-publish.cjs) refuses a plain npm publish of this folder.",
     "repository": {
         "type": "git",
         "url": "git+https://github.com/ronzahq/ronza-js.git",

@@ -57,12 +57,17 @@ key is refused until you call `shutdown()`. If the script cannot be loaded
 | `identify({ token })` | A fresh identity token, or `{ token: null }` for an anonymous visitor. |
 | `reset()` | Sign-out: the chat starts again with a new anonymous visitor. |
 | `context(fields \| null)` | Tells the agent about the page, for example `{ plan: 'Pro' }`. `null` clears it. |
+| `debug()` | Prints a checklist of the install to the browser's console. See below. |
 | `on(event, listener)` | Listens; returns a function that stops listening. |
 | `off(event, listener)` | Stops listening. |
 | `shutdown()` | Removes the chat from the page. |
 
 Events: `ready`, `open`, `close`, `message` (`{ from, text }`) and `error`
-(`{ code, message }`).
+(`{ code, message, reason }`). When the chat could not start, `code` is
+`boot_failed` and `reason` says why, as one of the install codes:
+`agent_not_found`, `website_not_allowed`, `identity_token_refused`,
+`too_many_requests`, `frame_blocked`, `no_answer` or `start_failed`. Each
+one is explained at `https://ronza.ai/docs/install/troubleshooting#<reason>`.
 
 ### Before the chat is ready
 
@@ -74,6 +79,22 @@ Its calls are kept until the script has arrived, so you can listen for an
 const loading = loadRonza({ agentKey: 'pk_YOUR_PUBLIC_KEY' });
 getRonza()?.on('error', (error) => console.warn(error.code, error.message));
 ```
+
+### When the chat does not appear
+
+Call `debug()`. It works before the chat is ready, and when it never is:
+
+```ts
+getRonza()?.debug();
+```
+
+The browser's console then shows a checklist: the script's address, the
+agent's key, whether the chat's frame answered, and the last error with a
+link to its section of the troubleshooting page,
+https://ronza.ai/docs/install/troubleshooting. Adding `?ronza_debug=1` to
+the page's address does the same without a code change. The output holds no
+token, no message text and no page-context values, so you can paste it into
+a message to Ronza's support.
 
 ### Server rendering
 

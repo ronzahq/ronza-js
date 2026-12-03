@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { arriveFakeLoader } from './fake-loader.test-support.ts';
+import type { RonzaEventDetails } from './index.ts';
 
 type WebModule = typeof import('./index.ts');
 
@@ -225,6 +226,15 @@ describe('loadRonza: the queue', () => {
         expect(resolved).toBe(false);
     });
 
+    it('queues debug made before the script arrives, so a chat that never starts can still be asked why', async () => {
+        const { loadRonza, getRonza } = await freshModule();
+        void loadRonza({ agentKey: 'pk_abc123' });
+        getRonza()?.debug();
+        expect(queuedCalls().slice(-1)).toEqual([['debug']]);
+        const loader = arriveFakeLoader();
+        expect(loader.calls.map((call) => call[0])).toEqual(['boot', 'on', 'debug']);
+    });
+
     it('getRonza is null before loadRonza is called', async () => {
         const { getRonza } = await freshModule();
         expect(getRonza()).toBeNull();
@@ -251,6 +261,7 @@ describe('the client', () => {
         ['reset', [], ['reset']],
         ['hide', [], ['hide']],
         ['show', [], ['show']],
+        ['debug', [], ['debug']],
         ['update', [{ theme: { mode: 'dark' } }], ['update', { theme: { mode: 'dark' } }]],
         ['identify', [{ token: 'fresh' }], ['identify', { token: 'fresh' }]],
         ['identify', [{ token: null }], ['identify', { token: null }]],
@@ -283,6 +294,20 @@ describe('the client', () => {
         expect(typeof unsubscribe).toBe('function');
         unsubscribe?.();
         expect(queuedCalls().slice(-2)).toEqual([['on', 'error', listener], ['off', 'error', listener]]);
+    });
+
+    it('an error listener hears the install code as reason, beside code and message', async () => {
+        const { loadRonza, getRonza } = await freshModule();
+        void loadRonza({ agentKey: 'pk_abc123' });
+        const listener = vi.fn();
+        getRonza()?.on('error', listener);
+        const loader = arriveFakeLoader();
+        loader.emit('error', { code: 'boot_failed', message: 'agent not found', reason: 'agent_not_found' });
+        expect(listener).toHaveBeenCalledWith({ code: 'boot_failed', message: 'agent not found', reason: 'agent_not_found' });
+    });
+
+    it('types the error detail with an optional reason (a loader released before the install codes sends none)', () => {
+        expectTypeOf<RonzaEventDetails['error']>().toEqualTypeOf<{ code: string; message: string; reason?: string }>();
     });
 
     it('off removes a listener', async () => {

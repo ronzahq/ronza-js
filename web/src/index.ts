@@ -22,8 +22,21 @@ export interface RonzaEventDetails {
     close: Record<string, never>;
     /** A message was added to the open conversation. `text` is what the visitor already sees on this page. */
     message: { from: 'visitor' | 'agent' | 'team'; text: string };
-    /** The chat could not start, or a sign-in token was refused. */
-    error: { code: string; message: string };
+    /**
+     * The chat could not start, or a sign-in token was refused. `code` is `boot_failed` when it could not start
+     * (`identity_refused` when a signed-in session can no longer be renewed).
+     */
+    error: {
+        code: string;
+        message: string;
+        /**
+         * Why the chat could not start, as one of the install codes: `agent_not_found`, `website_not_allowed`,
+         * `identity_token_refused`, `too_many_requests`, `frame_blocked`, `no_answer` or `start_failed`. Each is
+         * explained at `https://ronza.ai/docs/install/troubleshooting#<reason>`. Absent when the chat sent none
+         * (a code added later may appear too, so treat an unknown one like `start_failed`).
+         */
+        reason?: string;
+    };
 }
 
 export type RonzaEventListener<Name extends RonzaEventName> = (detail: RonzaEventDetails[Name]) => void;
@@ -104,6 +117,12 @@ export interface RonzaClient {
     show(): void;
     /** Replaces the page context; `null` clears it. */
     context(fields: PageContextFields | null): void;
+    /**
+     * Prints a checklist of the install to the browser's console (the script's address, the agent, the chat's
+     * frame, the last error with its link), then a live log. Works before the chat is ready, and when it never is.
+     * What it prints holds no token, no message text and no page-context values, so it can be pasted to support.
+     */
+    debug(): void;
     /** Adds a listener. Returns a function that removes it. */
     on<Name extends RonzaEventName>(name: Name, listener: RonzaEventListener<Name>): () => void;
     off<Name extends RonzaEventName>(name: Name, listener: RonzaEventListener<Name>): void;
@@ -201,6 +220,7 @@ function createClient(agentKey: string): RonzaClient {
         hide: () => callLoader('hide'),
         show: () => callLoader('show'),
         context: (fields) => callLoader('context', fields),
+        debug: () => callLoader('debug'),
         on: (name, listener) => {
             callLoader('on', name, listener);
             // Through the queue the loader's `on` returns nothing, and `off` works either way, so the unsubscribe
