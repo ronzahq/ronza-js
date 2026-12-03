@@ -31,7 +31,7 @@ export interface RonzaEventDetails {
         message: string;
         /**
          * Why the chat could not start, as one of the install codes: `agent_not_found`, `website_not_allowed`,
-         * `identity_token_refused`, `too_many_requests`, `frame_blocked`, `no_answer` or `start_failed`. Each is
+         * `identity_token_refused`, `too_many_requests`, `frame_blocked` or `start_failed`. Each is
          * explained at `https://ronza.ai/docs/install/troubleshooting#<reason>`. Absent when the chat sent none
          * (a code added later may appear too, so treat an unknown one like `start_failed`).
          */

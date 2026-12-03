@@ -87,7 +87,7 @@ a message to Ronza's support.
 When the chat could not start, the `error` event's `code` is `boot_failed`
 and its `reason` is one of the install codes (`agent_not_found`,
 `website_not_allowed`, `identity_token_refused`, `too_many_requests`,
-`frame_blocked`, `no_answer` or `start_failed`), each explained at
+`frame_blocked` or `start_failed`), each explained at
 `https://ronza.ai/docs/install/troubleshooting#<reason>`. `getToken` is not
 called again for any of them.
 

@@ -66,8 +66,8 @@ Events: `ready`, `open`, `close`, `message` (`{ from, text }`) and `error`
 (`{ code, message, reason }`). When the chat could not start, `code` is
 `boot_failed` and `reason` says why, as one of the install codes:
 `agent_not_found`, `website_not_allowed`, `identity_token_refused`,
-`too_many_requests`, `frame_blocked`, `no_answer` or `start_failed`. Each
-one is explained at `https://ronza.ai/docs/install/troubleshooting#<reason>`.
+`too_many_requests`, `frame_blocked` or `start_failed`. Each one is
+explained at `https://ronza.ai/docs/install/troubleshooting#<reason>`.
 
 ### Before the chat is ready
 
