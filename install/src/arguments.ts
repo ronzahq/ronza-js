@@ -24,7 +24,7 @@ Usage: npx @ronza.ai/install [options]
 
   --dir <folder>          the project's folder (default: the current folder)
   --framework <name>      skip the detection: ${RULE_NAMES.join(', ')}
-  --channel <name>        bubble or center, when the agent has both switched on
+  --channel <name>        bubble or center; without it, the chat bubble when both are on
   --dry-run               show the change and stop; needs no sign-in
   --yes                   make the change without asking
   --ignore-git-changes    go on when the project has uncommitted changes

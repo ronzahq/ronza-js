@@ -208,9 +208,14 @@ function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' 
     }
 }
 
-/** Step 5, second half: which of the two shapes goes on this website. Null when none can. */
-async function chooseChannel(context: Context, agent: AgentAnswer): Promise<Channel | null> {
-    const { terminal, options } = context.environment;
+/**
+ * Step 5, second half: which of the two shapes goes on this website. Null when none can.
+ *
+ * `--channel` decides when it is given. Otherwise the one that is on; and when both are on, the chat bubble, with
+ * one line that says how to get Center stage instead. Nothing is asked: the choice is made by the flag.
+ */
+function chooseChannel(context: Context, agent: AgentAnswer): Channel | null {
+    const { options } = context.environment;
     const on: Record<Channel, boolean> = { bubble: agent.channels.bubble.on, center: agent.channels.center.on };
     if (!on.bubble && !on.center) {
         context.print('Neither the chat bubble nor Center stage is switched on for this agent. Switch one on in Ronza Chat, then run the command again.');
@@ -224,18 +229,8 @@ async function chooseChannel(context: Context, agent: AgentAnswer): Promise<Chan
         return null;
     }
     if (!on.bubble || !on.center) return on.bubble ? 'bubble' : 'center';
-    if (!terminal.interactive) {
-        context.print('Both the chat bubble and Center stage are switched on for this agent. Using the chat bubble. For Center stage, run the command with --channel center.');
-        return 'bubble';
-    }
-    context.print('This agent has both the chat bubble and Center stage switched on.');
-    context.print('  1. The chat bubble');
-    context.print('  2. Center stage');
-    for (;;) {
-        const answer = (await terminal.ask('Which one goes on this website? Type 1 or 2: ')).trim();
-        if (answer === '1') return 'bubble';
-        if (answer === '2') return 'center';
-    }
+    context.print('Center stage is also on for this agent. To install it instead, run again with --channel center.');
+    return 'bubble';
 }
 
 type WaitOutcome = 'seen' | 'refused' | 'not-seen' | 'failed' | 'interrupted';
@@ -552,7 +547,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
             return EXIT_CODE.failed;
         }
         print(`Agent: ${printable(agent.value.agent.name)}, in the workspace ${printable(agent.value.workspace.name)}.`);
-        const channel = await chooseChannel(context, agent.value);
+        const channel = chooseChannel(context, agent.value);
         if (channel === null) {
             print('Nothing was changed.');
             return EXIT_CODE.failed;

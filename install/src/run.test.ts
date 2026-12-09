@@ -704,13 +704,38 @@ describe('the chat bubble or Center stage', () => {
         expect(readFileSync(path.join(folder, 'index.html'), 'utf8')).toContain(TEST_CENTER_LINE);
     });
 
-    it('asks which one when both are on', async () => {
+    const ALSO_ON = 'Center stage is also on for this agent. To install it instead, run again with --channel center.';
+
+    it('installs the chat bubble when both are on, without asking, and says how to get Center stage instead', async () => {
         standIn.script.agent = agentAnswer({ bubble: true, center: true });
         const folder = copyOfTestProject('react-vite');
-        const outcome = await run(folder, ['--no-wait', '--no-package-install'], { answers: ['y', '', '2'] });
+        // In a terminal: the yes to the diff and the Enter for the sign-in are the only two things asked.
+        const outcome = await run(folder, ['--no-wait', '--no-package-install'], { answers: ['y', ''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
-        expect(outcome.questions[2]).toContain('1 or 2');
-        expect(readFileSync(path.join(folder, 'src/main.tsx'), 'utf8')).toContain(`<RonzaWidget agentKey="${TEST_KEY}" channel="center" />`);
+        expect(outcome.questions).toHaveLength(2);
+        expect(outcome.output.split(ALSO_ON)).toHaveLength(2);
+        expect(readFileSync(path.join(folder, 'src/main.tsx'), 'utf8')).toContain(`<RonzaWidget agentKey="${TEST_KEY}" />`);
+    });
+
+    it('does the same with no terminal attached', async () => {
+        standIn.script.agent = agentAnswer({ bubble: true, center: true });
+        const folder = copyOfTestProject('html');
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output.split(ALSO_ON)).toHaveLength(2);
+        expect(readFileSync(path.join(folder, 'index.html'), 'utf8')).toContain(TEST_LINE);
+        expect(readFileSync(path.join(folder, 'index.html'), 'utf8')).not.toContain('/center.js');
+    });
+
+    it('says nothing about Center stage when the chat bubble was asked for by name, or when it is the only one on', async () => {
+        standIn.script.agent = agentAnswer({ bubble: true, center: true });
+        const named = await run(copyOfTestProject('html'), [...UNATTENDED, '--channel', 'bubble'], { interactive: false });
+        expect(named.exitCode, named.output).toBe(0);
+        expect(named.output).not.toContain('Center stage is also on');
+        standIn.script.agent = agentAnswer({ bubble: true, center: false });
+        const only = await run(copyOfTestProject('html'), ['--no-wait'], { answers: ['y', ''] });
+        expect(only.exitCode, only.output).toBe(0);
+        expect(only.output).not.toContain('Center stage is also on');
     });
 
     it('takes --channel as the answer', async () => {
@@ -720,15 +745,6 @@ describe('the chat bubble or Center stage', () => {
         expect(outcome.exitCode, outcome.output).toBe(0);
         expect(outcome.output).toContain('/center.js');
         expect(readFileSync(path.join(folder, 'index.html'), 'utf8')).toContain(TEST_CENTER_LINE);
-    });
-
-    it('uses the chat bubble, and says so, when both are on and there is no terminal and no --channel', async () => {
-        standIn.script.agent = agentAnswer({ bubble: true, center: true });
-        const folder = copyOfTestProject('html');
-        const outcome = await run(folder, UNATTENDED, { interactive: false });
-        expect(outcome.exitCode, outcome.output).toBe(0);
-        expect(outcome.output).toContain('--channel center');
-        expect(readFileSync(path.join(folder, 'index.html'), 'utf8')).toContain(TEST_LINE);
     });
 
     it('stops with the troubleshooting link when neither is on, or when the one asked for is off', async () => {

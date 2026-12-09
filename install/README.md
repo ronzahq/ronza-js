@@ -21,7 +21,8 @@ Guides for doing the same by hand: https://ronza.ai/docs/install
    agent than the one you pick.
 4. Shows the change as a diff and asks for a yes. Your agent's key is written as `pk_…` at this point.
 5. Asks you to sign in to Ronza: it prints a one-time code and opens your browser, where you approve it and pick
-   the agent. If the agent has both the chat bubble and Center stage switched on, it asks which one.
+   the agent. If the agent has both the chat bubble and Center stage switched on, it installs the chat bubble and
+   says so; run it with `--channel center` for Center stage.
 6. Adds the npm package when the project needs one, with the project's own package manager, and writes the files.
    The command is shown with the diff, and it runs no install scripts (`--ignore-scripts`; for yarn 3 and later,
    `YARN_ENABLE_SCRIPTS=false yarn add --mode=skip-build`; with yarn 2, which has no such way, the command is left
@@ -68,7 +69,7 @@ Jekyll and the rest) it changes nothing: it prints the address of the matching g
 ```
 --dir <folder>          the project's folder (default: the current folder)
 --framework <name>      skip the detection: html, react-vite, nextjs, astro, express-pug
---channel <name>        bubble or center, when the agent has both switched on
+--channel <name>        bubble or center; without it, the chat bubble when both are on
 --dry-run               show the change and stop; needs no sign-in
 --yes                   make the change without asking
 --ignore-git-changes    go on when the project has uncommitted changes
