@@ -1,0 +1,289 @@
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer } from './install-values.ts';
+import { planRule, type FileChange, type RulePlan } from './rules.ts';
+import { copyOfTestProject, emptyTemporaryFolder, fixture, removeTemporaryFolders, testProjectFile, TEST_CENTER_LINE, TEST_KEY, TEST_LINE } from './test-support.ts';
+
+afterAll(removeTemporaryFolders);
+
+const AGENT: AgentAnswer = {
+    workspace: { name: 'Acme' },
+    agent: { id: 'agent-1', name: 'Mug helper', publicKey: TEST_KEY },
+    channels: { bubble: { on: true, line: TEST_LINE }, center: { on: true, line: TEST_CENTER_LINE } },
+};
+
+function values(channel: 'bubble' | 'center' = 'bubble') {
+    const result = installValuesFromAgent(AGENT, channel);
+    if (!result.ok) throw new Error(result.problem);
+    return result.values;
+}
+
+function changesOf(plan: RulePlan): readonly FileChange[] {
+    if (plan.kind !== 'changes') throw new Error(`expected changes, got ${JSON.stringify(plan)}`);
+    return plan.changes;
+}
+
+function write(folder: string, relativePath: string, content: string): void {
+    mkdirSync(path.dirname(path.join(folder, relativePath)), { recursive: true });
+    writeFileSync(path.join(folder, relativePath), content);
+}
+
+describe('what the server says about the agent', () => {
+    it('gives the line, its address and the key', () => {
+        expect(values()).toEqual({ publicKey: TEST_KEY, line: TEST_LINE, scriptAddress: `https://cdn.ronza.ai/w/${TEST_KEY}.js`, scriptOrigin: null, channel: 'bubble' });
+        expect(values('center')).toMatchObject({ line: TEST_CENTER_LINE, scriptAddress: `https://cdn.ronza.ai/w/${TEST_KEY}/center.js`, channel: 'center' });
+    });
+
+    it('keeps the origin of a line that is not on cdn.ronza.ai, for the packages', () => {
+        const local = { ...AGENT, channels: { ...AGENT.channels, bubble: { on: true, line: `<script async src="http://localhost:4010/w/${TEST_KEY}.js"></script>` } } };
+        expect(installValuesFromAgent(local, 'bubble')).toMatchObject({ ok: true, values: { scriptOrigin: 'http://localhost:4010' } });
+    });
+
+    it('refuses a line that is not exactly the install line, so nothing else can be written into a project', () => {
+        const lines = [
+            '<script src="https://cdn.ronza.ai/w/pk_test123.js"></script><script>alert(1)</script>',
+            '<script async src="https://cdn.ronza.ai/w/pk_test123.js" onload="x()"></script>',
+            '<script async src="https://cdn.ronza.ai/w/pk_other.js"></script>',
+            '<script async src="javascript:alert(1)"></script>',
+            `<script async src="https://cdn.ronza.ai/w/${TEST_KEY}/center.js"></script>`,
+            '',
+        ];
+        for (const line of lines) {
+            const answer = { ...AGENT, channels: { ...AGENT.channels, bubble: { on: true, line } } };
+            expect(installValuesFromAgent(answer, 'bubble'), line).toMatchObject({ ok: false });
+        }
+        expect(installValuesFromAgent({ ...AGENT, agent: { ...AGENT.agent, publicKey: 'pk_"><script>' } }, 'bubble')).toMatchObject({ ok: false });
+        expect(installValuesFromAgent({ ...AGENT, channels: { ...AGENT.channels, center: { on: true, line: TEST_LINE } } }, 'center')).toMatchObject({ ok: false });
+    });
+
+    it('has a sample for the diff shown before sign-in, with the key written as pk_…', () => {
+        expect(PREVIEW_VALUES.bubble.line).toBe('<script async src="https://cdn.ronza.ai/w/pk_….js"></script>');
+        expect(PREVIEW_VALUES.center.line).toBe('<script async src="https://cdn.ronza.ai/w/pk_…/center.js"></script>');
+        expect(PREVIEW_VALUES.bubble.publicKey).toBe('pk_…');
+    });
+});
+
+describe('plain HTML', () => {
+    it('puts the line above the closing body tag of every page, in the folder and one level down', () => {
+        const folder = copyOfTestProject('html');
+        const plan = planRule('html', folder, values());
+        expect(plan).toMatchObject({ kind: 'changes', packageName: null, leftOut: [] });
+        expect(changesOf(plan)).toEqual([
+            {
+                path: 'about.html',
+                before: testProjectFile('html', 'about.html'),
+                after: testProjectFile('html', 'about.html').replace('        </main>\n    </body>', `        </main>\n        ${TEST_LINE}\n    </body>`),
+            },
+            {
+                path: 'index.html',
+                before: testProjectFile('html', 'index.html'),
+                after: testProjectFile('html', 'index.html').replace('        </main>\n    </body>', `        </main>\n        ${TEST_LINE}\n    </body>`),
+            },
+            {
+                path: 'pages/contact.html',
+                before: testProjectFile('html', 'pages/contact.html'),
+                after: testProjectFile('html', 'pages/contact.html').replace('  </main>\n</body>', `  </main>\n  ${TEST_LINE}\n</body>`),
+            },
+        ]);
+    });
+
+    it('writes the Center stage line as the server gave it', () => {
+        const plan = planRule('html', copyOfTestProject('html'), values('center'));
+        for (const change of changesOf(plan)) expect(change.after).toContain(`${TEST_CENTER_LINE}\n`);
+    });
+
+    it('leaves out and names a page without exactly one closing body tag, and looks no deeper than one level', () => {
+        const folder = copyOfTestProject('html');
+        write(folder, 'part.html', fixture('html/no-closing-body.html'));
+        write(folder, 'two.html', fixture('html/two-bodies.html'));
+        write(folder, 'pages/deep/deeper.html', '<body>\n</body>\n');
+        write(folder, 'node_modules/thing/index.html', '<body>\n</body>\n');
+        write(folder, 'dist/index.html', '<body>\n</body>\n');
+        write(folder, 'build/index.html', '<body>\n</body>\n');
+        write(folder, '.cache/index.html', '<body>\n</body>\n');
+        const plan = planRule('html', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['about.html', 'index.html', 'pages/contact.html']);
+        expect(plan).toMatchObject({
+            leftOut: [
+                { path: 'part.html', why: 'it has no closing body tag' },
+                { path: 'two.html', why: 'it has more than one closing body tag' },
+            ],
+        });
+    });
+
+    it('does not apply to a folder with more than 50 pages, or with no page it can edit', () => {
+        const many = emptyTemporaryFolder();
+        for (let index = 0; index < 51; index += 1) write(many, `page-${index}.html`, '<body>\n</body>\n');
+        expect(planRule('html', many, values())).toMatchObject({ kind: 'does-not-apply' });
+        const none = emptyTemporaryFolder();
+        write(none, 'part.html', fixture('html/no-closing-body.html'));
+        expect(planRule('html', none, values())).toMatchObject({ kind: 'does-not-apply' });
+    });
+});
+
+describe('Vite and React', () => {
+    it('adds the package and renders the widget once in the entry file named by index.html', () => {
+        const plan = planRule('react-vite', copyOfTestProject('react-vite'), values());
+        expect(plan).toMatchObject({ kind: 'changes', packageName: '@ronza.ai/react', leftOut: [] });
+        expect(changesOf(plan)).toEqual([{
+            path: 'src/main.tsx',
+            before: testProjectFile('react-vite', 'src/main.tsx'),
+            after: testProjectFile('react-vite', 'src/main.tsx')
+                .replace('import { App } from \'./App.tsx\';\n', 'import { App } from \'./App.tsx\';\nimport { RonzaWidget } from \'@ronza.ai/react\';\n')
+                .replace('        <App />\n', `        <App />\n        <RonzaWidget agentKey="${TEST_KEY}" />\n`),
+        }]);
+    });
+
+    it('sets channel to center for Center stage, and the script origin when the line is not on cdn.ronza.ai', () => {
+        expect(changesOf(planRule('react-vite', copyOfTestProject('react-vite'), values('center')))[0].after).toContain(`<RonzaWidget agentKey="${TEST_KEY}" channel="center" />`);
+        const local = installValuesFromAgent({ ...AGENT, channels: { ...AGENT.channels, bubble: { on: true, line: `<script async src="http://127.0.0.1:4010/w/${TEST_KEY}.js"></script>` } } }, 'bubble');
+        if (!local.ok) throw new Error(local.problem);
+        expect(changesOf(planRule('react-vite', copyOfTestProject('react-vite'), local.values))[0].after).toContain(`<RonzaWidget agentKey="${TEST_KEY}" scriptOrigin="http://127.0.0.1:4010" />`);
+    });
+
+    it('does not apply without one module script in index.html that names a file of the project', () => {
+        const noIndex = copyOfTestProject('react-vite');
+        rmSync(path.join(noIndex, 'index.html'));
+        expect(planRule('react-vite', noIndex, values())).toMatchObject({ kind: 'does-not-apply' });
+        const twoEntries = copyOfTestProject('react-vite');
+        write(twoEntries, 'index.html', '<body>\n<script type="module" src="/src/main.tsx"></script>\n<script type="module" src="/src/App.tsx"></script>\n</body>\n');
+        expect(planRule('react-vite', twoEntries, values())).toMatchObject({ kind: 'does-not-apply' });
+        const outside = copyOfTestProject('react-vite');
+        write(outside, 'index.html', '<body>\n<script type="module" src="../elsewhere/main.tsx"></script>\n</body>\n');
+        expect(planRule('react-vite', outside, values())).toMatchObject({ kind: 'does-not-apply' });
+    });
+});
+
+describe('Next.js with an app folder', () => {
+    it('adds the package, a new client component beside the layout, and renders it after the children', () => {
+        const plan = planRule('nextjs', copyOfTestProject('nextjs'), values());
+        expect(plan).toMatchObject({ kind: 'changes', packageName: '@ronza.ai/react', leftOut: [] });
+        expect(changesOf(plan)).toEqual([
+            {
+                path: 'app/layout.tsx',
+                before: testProjectFile('nextjs', 'app/layout.tsx'),
+                after: testProjectFile('nextjs', 'app/layout.tsx')
+                    .replace('import type { ReactNode } from \'react\';\n', 'import type { ReactNode } from \'react\';\nimport { RonzaChat } from \'./ronza-chat\';\n')
+                    .replace('                {children}\n', '                {children}\n                <RonzaChat />\n'),
+            },
+            {
+                path: 'app/ronza-chat.tsx',
+                before: null,
+                after: [
+                    '\'use client\';',
+                    '',
+                    'import { RonzaWidget } from \'@ronza.ai/react\';',
+                    '',
+                    '/** The Ronza chat agent, for the root layout. A client component: the chat runs in the browser only. */',
+                    'export function RonzaChat() {',
+                    `    return <RonzaWidget agentKey="${TEST_KEY}" />;`,
+                    '}',
+                    '',
+                ].join('\n'),
+            },
+        ]);
+    });
+
+    it('works in src/app, in a .jsx layout, with the new file in the same language', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', '{"dependencies":{"next":"16.0.0"}}');
+        write(folder, 'src/app/layout.jsx', fixture('next/layout.jsx'));
+        const changes = changesOf(planRule('nextjs', folder, values('center')));
+        expect(changes.map((change) => change.path)).toEqual(['src/app/layout.jsx', 'src/app/ronza-chat.jsx']);
+        expect(changes[1].after).toContain(`\treturn <RonzaWidget agentKey="${TEST_KEY}" channel="center" />\n`);
+    });
+
+    it('does not apply when the children are not rendered exactly once, or a ronza-chat file is already there', () => {
+        const twice = emptyTemporaryFolder();
+        write(twice, 'app/layout.tsx', fixture('next/layout-two-children.tsx'));
+        expect(planRule('nextjs', twice, values())).toMatchObject({ kind: 'does-not-apply' });
+        const taken = copyOfTestProject('nextjs');
+        write(taken, 'app/ronza-chat.tsx', 'export const somethingElse = 1;\n');
+        expect(planRule('nextjs', taken, values())).toMatchObject({ kind: 'does-not-apply' });
+        expect(planRule('nextjs', emptyTemporaryFolder(), values())).toMatchObject({ kind: 'does-not-apply' });
+    });
+});
+
+describe('Astro', () => {
+    const ASTRO_LINE = `<script is:inline async src="https://cdn.ronza.ai/w/${TEST_KEY}.js"></script>`;
+
+    it('puts the line, marked is:inline, above the closing body tag of each layout that has one', () => {
+        const plan = planRule('astro', copyOfTestProject('astro'), values());
+        expect(plan).toMatchObject({ kind: 'changes', packageName: null, leftOut: [] });
+        expect(changesOf(plan)).toEqual([{
+            path: 'src/layouts/Layout.astro',
+            before: testProjectFile('astro', 'src/layouts/Layout.astro'),
+            after: testProjectFile('astro', 'src/layouts/Layout.astro').replace('        <slot />\n    </body>', `        <slot />\n        ${ASTRO_LINE}\n    </body>`),
+        }]);
+    });
+
+    it('leaves out and names a layout with two bodies, and skips layouts that have no body tag', () => {
+        const folder = copyOfTestProject('astro');
+        write(folder, 'src/layouts/Themed.astro', fixture('astro/Layout-two-bodies.astro'));
+        write(folder, 'src/layouts/Post.astro', '---\nimport Layout from \'./Layout.astro\';\n---\n<Layout title="Post"><slot /></Layout>\n');
+        const plan = planRule('astro', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['src/layouts/Layout.astro']);
+        expect(plan).toMatchObject({ leftOut: [{ path: 'src/layouts/Themed.astro', why: 'it has more than one closing body tag' }] });
+    });
+
+    it('uses the pages that have a body tag when no layout has one', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'src/pages/index.astro', '---\n---\n<html>\n    <body>\n        <h1>Hello</h1>\n    </body>\n</html>\n');
+        write(folder, 'src/pages/blog/post.astro', '---\n---\n<html>\n    <body>\n        <h1>Post</h1>\n    </body>\n</html>\n');
+        write(folder, 'src/components/Card.astro', '<div><slot /></div>\n');
+        const changes = changesOf(planRule('astro', folder, values()));
+        expect(changes.map((change) => change.path)).toEqual(['src/pages/blog/post.astro', 'src/pages/index.astro']);
+        expect(changes[1].after).toBe(`---\n---\n<html>\n    <body>\n        <h1>Hello</h1>\n        ${ASTRO_LINE}\n    </body>\n</html>\n`);
+    });
+
+    it('does not apply when nothing has exactly one body', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'src/layouts/Themed.astro', fixture('astro/Layout-two-bodies.astro'));
+        expect(planRule('astro', folder, values())).toMatchObject({ kind: 'does-not-apply' });
+    });
+});
+
+describe('Express and Pug', () => {
+    const PUG_LINE = `script(async src="https://cdn.ronza.ai/w/${TEST_KEY}.js")`;
+
+    it('adds the script as the last child of body in the layout the other templates extend', () => {
+        const plan = planRule('express-pug', copyOfTestProject('express-pug'), values());
+        expect(plan).toMatchObject({ kind: 'changes', packageName: null, leftOut: [] });
+        expect(changesOf(plan)).toEqual([{
+            path: 'views/layout.pug',
+            before: testProjectFile('express-pug', 'views/layout.pug'),
+            after: `${testProjectFile('express-pug', 'views/layout.pug')}        ${PUG_LINE}\n`,
+        }]);
+    });
+
+    it('prefers the layout that is extended over a page that has a body of its own', () => {
+        const folder = copyOfTestProject('express-pug');
+        write(folder, 'views/error.pug', 'doctype html\nhtml\n    body\n        h1 Error\n');
+        expect(changesOf(planRule('express-pug', folder, values())).map((change) => change.path)).toEqual(['views/layout.pug']);
+    });
+
+    it('asks which one when two layouts are extended, and edits the ones that were chosen', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'views/layouts/shop.pug', fixture('pug/layout-shop.pug'));
+        write(folder, 'views/layouts/admin.pug', fixture('pug/layout-admin.pug'));
+        write(folder, 'views/index.pug', 'extends layouts/shop\n\nblock content\n  h1 Shop\n');
+        write(folder, 'views/admin/index.pug', 'extends ../layouts/admin.pug\n\nblock content\n  h1 Admin\n');
+        expect(planRule('express-pug', folder, values())).toEqual({
+            kind: 'choose',
+            what: 'More than one Pug layout has a body tag.',
+            candidates: ['views/layouts/admin.pug', 'views/layouts/shop.pug'],
+        });
+        const one = changesOf(planRule('express-pug', folder, values(), ['views/layouts/shop.pug']));
+        expect(one).toEqual([{ path: 'views/layouts/shop.pug', before: fixture('pug/layout-shop.pug'), after: `${fixture('pug/layout-shop.pug')}    ${PUG_LINE}\n` }]);
+        const both = changesOf(planRule('express-pug', folder, values(), ['views/layouts/admin.pug', 'views/layouts/shop.pug']));
+        expect(both.map((change) => change.path)).toEqual(['views/layouts/admin.pug', 'views/layouts/shop.pug']);
+        expect(both[0].after).toBe(`${fixture('pug/layout-admin.pug')}    ${PUG_LINE}\n`);
+    });
+
+    it('does not apply without a template that has a body tag', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'views/index.pug', 'h1 Hello\n');
+        expect(planRule('express-pug', folder, values())).toMatchObject({ kind: 'does-not-apply' });
+    });
+});

@@ -2,7 +2,7 @@
     "name": "ronza-js",
     "version": "0.0.0",
     "private": true,
-    "description": "The source of @ronza.ai/web and @ronza.ai/react, the sign-in recipes and the example apps.",
+    "description": "The source of @ronza.ai/web, @ronza.ai/react and @ronza.ai/install, the sign-in recipes and the example apps.",
     "license": "MIT",
     "packageManager": "pnpm@9.15.4",
     "engines": {
@@ -10,9 +10,9 @@
     },
     "scripts": {
         "pnpm:devPreinstall": "node scripts/refuse-install-inside-another-workspace.cjs",
-        "build": "pnpm --filter @ronza.ai/react run build",
-        "typecheck": "pnpm --filter @ronza.ai/web --filter @ronza.ai/react --filter @ronza.ai/recipes run typecheck",
-        "test": "vitest run && pnpm --filter @ronza.ai/web --filter @ronza.ai/react --filter @ronza.ai/recipes run test"
+        "build": "pnpm --filter @ronza.ai/react run build && pnpm --filter @ronza.ai/install run build",
+        "typecheck": "pnpm --filter @ronza.ai/web --filter @ronza.ai/react --filter @ronza.ai/install --filter @ronza.ai/recipes run typecheck",
+        "test": "vitest run && pnpm --filter @ronza.ai/web --filter @ronza.ai/react --filter @ronza.ai/install --filter @ronza.ai/recipes run test"
     },
     "devDependencies": {
         "@types/node": "^22.0.0",

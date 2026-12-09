@@ -1,0 +1,50 @@
+{
+    "name": "@ronza.ai/install",
+    "version": "0.1.0",
+    "description": "Add your Ronza agent to a website's code with one command: npx @ronza.ai/install. It finds what the project is built with, shows the change, and applies it after a yes.",
+    "keywords": [
+        "ronza",
+        "chat",
+        "widget",
+        "agent",
+        "install",
+        "cli"
+    ],
+    "license": "MIT",
+    "//": "No run-time dependency: the program is bundled into dist/cli.js, with @babel/parser (one exact version) inside it. Publish from a packed file (pnpm pack, then npm publish of that file). scripts/check-before-publish.cjs runs before a pack and before a publish and refuses a missing or stale dist/cli.js and any run-time dependency.",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/ronzahq/ronza-js.git",
+        "directory": "install"
+    },
+    "homepage": "https://ronza.ai/docs/install",
+    "type": "module",
+    "bin": {
+        "ronza-install": "./dist/cli.js"
+    },
+    "files": [
+        "dist",
+        "README.md",
+        "LICENSE"
+    ],
+    "publishConfig": {
+        "access": "public"
+    },
+    "engines": {
+        "node": ">=18"
+    },
+    "scripts": {
+        "build": "vite build",
+        "test": "vitest run",
+        "typecheck": "tsc --noEmit -p tsconfig.json",
+        "prepack": "node scripts/check-before-publish.cjs",
+        "prepublishOnly": "node scripts/check-before-publish.cjs"
+    },
+    "devDependencies": {
+        "@babel/parser": "7.29.7",
+        "@types/node": "^22.0.0",
+        "typescript": "^5.7.3",
+        "vite": "^6.0.11",
+        "vitest": "^2.0.0"
+    }
+}

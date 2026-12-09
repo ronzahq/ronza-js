@@ -1,0 +1,19 @@
+---
+const { title, dark } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>{title}</title>
+    </head>
+    {dark ? (
+        <body class="dark">
+            <slot />
+        </body>
+    ) : (
+        <body>
+            <slot />
+        </body>
+    )}
+</html>

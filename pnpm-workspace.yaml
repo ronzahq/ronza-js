@@ -1,8 +1,11 @@
 packages:
     - "web"
     - "react"
+    - "install"
     - "recipes"
     - "examples/*"
     # The Angular example installs on its own (examples/angular/pnpm-lock.yaml): its build tools would otherwise
     # change which versions the other packages resolve.
     - "!examples/angular"
+    # The installer's test projects (install/test-projects) are not part of this workspace: each is a project of
+    # its own, with its own lockfile, as a customer's project is.

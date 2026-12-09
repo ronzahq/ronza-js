@@ -105,6 +105,24 @@ importers:
         specifier: 3.3.14
         version: 3.3.14(typescript@5.9.3)
 
+  install:
+    devDependencies:
+      '@babel/parser':
+        specifier: 7.29.7
+        version: 7.29.7
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.0
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+      vite:
+        specifier: ^6.0.11
+        version: 6.4.3(@types/node@22.20.0)
+      vitest:
+        specifier: ^2.0.0
+        version: 2.1.9(@types/node@22.20.0)(jsdom@25.0.1)
+
   react:
     dependencies:
       '@ronza.ai/web':
@@ -237,6 +255,11 @@ packages:
 
   '@babel/parser@7.29.15':
     resolution: {integrity: sha512-RpKWyisHoP81twtSCgmE02iU0RnPcq1DN5bBEbpUePrjA9Q3wXhufnCJrrayPpoZieqFh3zyZQqwtSK0gGccRA==}
+    engines: {node: '>=6.0.0'}
+    hasBin: true
+
+  '@babel/parser@7.29.7':
+    resolution: {integrity: sha512-hnORnjP/1P/zFEndoeX+n+t1RwWRJiJpM/jO7FW32Kn9r5+sJB2JWOdYo4L6k78j15eCwY3Gm/7364B1EMwtNg==}
     engines: {node: '>=6.0.0'}
     hasBin: true
 
@@ -1897,6 +1920,10 @@ snapshots:
       '@babel/types': 7.29.15
 
   '@babel/parser@7.29.15':
+    dependencies:
+      '@babel/types': 7.29.15
+
+  '@babel/parser@7.29.7':
     dependencies:
       '@babel/types': 7.29.15
 

@@ -1,0 +1,481 @@
+import path from 'node:path';
+import { applyChanges, snapshotFiles, type FileSnapshot, type FileWriter } from './apply.ts';
+import type { RunOptions } from './arguments.ts';
+import { unifiedDiff } from './diff.ts';
+import type { GitState } from './git.ts';
+import { INSTALLER_VERSION, type HttpClient } from './http.ts';
+import { readAgent, readSightings, startWatch } from './install-api.ts';
+import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer, type Channel } from './install-values.ts';
+import {
+    addPackageCommand, detectPackageManager, findExistingInstall, guideOfRule, LOCKFILE_NAMES, readProject, recognise, RULE_TITLES,
+    type GuideSlug, type RuleName,
+} from './project.ts';
+import { planRule, type FileChange, type RulePlan } from './rules.ts';
+import { requestDeviceAuthorization, revokeToken, waitForToken, type Clock } from './sign-in.ts';
+import { isYes, printable, withoutControlCharacters, type Terminal } from './terminal.ts';
+
+/**
+ * One run of the installer, in this order:
+ *
+ *   1. look at the project                  5. sign in, read the agent
+ *   2. check git                            6. add the package, write the files
+ *   3. recognise what it is built with      7. wait until the agent is seen loading
+ *   4. show the change, ask for a yes       8. revoke the token, say what is left
+ *
+ * Nothing is written before step 6, and nothing is asked of Ronza before step 5: `--dry-run` and a project that is
+ * not recognised never sign in. It never commits, pushes, deploys, creates a branch, starts or builds the project,
+ * and it sends nothing from the project anywhere.
+ */
+
+export interface RunEnvironment {
+    readonly options: RunOptions;
+    /** `--dir` is read from here. */
+    readonly currentFolder: string;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly terminal: Terminal;
+    readonly http: HttpClient;
+    readonly clock: Clock;
+    readonly readGitState: (folder: string) => GitState;
+    /** Resolves with false when no browser could be opened. */
+    readonly openBrowser: (address: string) => Promise<boolean>;
+    /** Runs the package manager in the project's folder. Resolves with whether it succeeded. */
+    readonly runPackageManager: (command: string, args: readonly string[], folder: string) => Promise<boolean>;
+    readonly writeFile?: FileWriter;
+    /** Told how to revoke the token while one exists, and null once it is revoked: for Ctrl+C. */
+    readonly onToken?: (revoke: (() => Promise<void>) | null) => void;
+}
+
+/** 0: installed, or already installed. 1: an error or a refusal. 2: the project was not recognised. */
+export const EXIT_CODE = { done: 0, failed: 1, notRecognised: 2 } as const;
+
+const DEFAULT_API_URL = 'https://api.ronza.ai';
+const DEFAULT_SITE_URL = 'https://ronza.ai';
+const SIGHTINGS_EVERY_MILLISECONDS = 3000;
+const LONGEST_WAIT_SECONDS = 600;
+const MOST_GIT_ENTRIES_SHOWN = 20;
+
+const CHANNEL_NAMES: Readonly<Record<Channel, string>> = { bubble: 'the chat bubble', center: 'Center stage' };
+
+/** One sentence for each reason the server can give for refusing the agent on a website. */
+const REFUSAL_SENTENCES: Readonly<Record<string, string>> = {
+    agent_not_found: 'The key in the install line names no published agent.',
+    website_not_allowed: '"Only on my websites" is switched on in Ronza Chat, and this website is not on the list.',
+    channel_off: 'The chat bubble, or Center stage, is switched off for this agent in Ronza Chat.',
+    chat_paused: 'Ronza has paused the chat on every website. Nothing in your project is the cause.',
+    identity_token_refused: 'The page handed over an identity token for a signed-in visitor, and Ronza refused it.',
+    too_many_requests: 'This internet address asked Ronza too often in a short time and was told to wait.',
+};
+
+interface Settings {
+    readonly apiUrl: string;
+    readonly siteUrl: string;
+}
+
+interface Context extends Settings {
+    readonly environment: RunEnvironment;
+    readonly folder: string;
+    print(text?: string): void;
+}
+
+function baseAddress(value: string | undefined, fallback: string): string | null {
+    const text = (value ?? '').trim() || fallback;
+    try {
+        const address = new URL(text);
+        if (address.protocol !== 'https:' && address.protocol !== 'http:') return null;
+        return address.toString().replace(/\/+$/, '');
+    } catch {
+        return null;
+    }
+}
+
+function guideAddress(context: Settings, guide: GuideSlug | null): string {
+    return guide === null ? `${context.siteUrl}/docs/install` : `${context.siteUrl}/docs/install/${guide}`;
+}
+
+function troubleshootingAddress(context: Settings, code: string | null): string {
+    return `${context.siteUrl}/docs/install/troubleshooting${code === null ? '' : `#${code}`}`;
+}
+
+/** The prompt for a coding assistant: the first code block fenced as text on the website's coding-assistant page. Null when it cannot be had. */
+async function fetchPrompt(context: Context): Promise<string | null> {
+    try {
+        const answer = await context.environment.http({ method: 'GET', url: `${context.siteUrl}/docs/install/coding-assistant.md`, accept: 'text/markdown' });
+        if (answer.status !== 200) return null;
+        const block = /^```text[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/m.exec(answer.body);
+        if (!block) return null;
+        // Printed as it is, except for control characters, which have no business in a prompt.
+        const prompt = withoutControlCharacters(block[1], '\n\t').trim();
+        return prompt === '' || prompt.length > 20_000 ? null : prompt;
+    } catch {
+        return null;
+    }
+}
+
+async function notRecognised(context: Context, headline: string, guide: GuideSlug): Promise<number> {
+    context.print(headline);
+    context.print('Nothing was changed.');
+    context.print('');
+    context.print(`The guide: ${guideAddress(context, guide)}`);
+    const prompt = await fetchPrompt(context);
+    if (prompt !== null) {
+        context.print('');
+        context.print('Or give this prompt to your coding assistant, with your agent\'s own install line in it (from its Install page in Ronza Chat):');
+        context.print('');
+        context.print(prompt);
+    }
+    return EXIT_CODE.notRecognised;
+}
+
+/** Step 2. Resolves with false when the run must stop. */
+async function gitAllowsTheRun(context: Context, git: GitState): Promise<boolean> {
+    const { terminal, options } = context.environment;
+    if (options.ignoreGitChanges || git.kind === 'clean') return true;
+    if (git.kind === 'changes') {
+        context.print('This project has uncommitted changes:');
+        for (const entry of git.entries.slice(0, MOST_GIT_ENTRIES_SHOWN)) context.print(`  ${entry}`);
+        if (git.entries.length > MOST_GIT_ENTRIES_SHOWN) context.print(`  and ${git.entries.length - MOST_GIT_ENTRIES_SHOWN} more`);
+        context.print('The installer\'s change is easier to read and to undo when it is the only one.');
+    } else {
+        context.print('This folder is not in a git repository, so the installer\'s change cannot be undone with git.');
+    }
+    if (!terminal.interactive) {
+        context.print('Stopped, because there is no terminal to ask in. Nothing was changed. To go on anyway, run the command again with --ignore-git-changes.');
+        return false;
+    }
+    if (!isYes(await terminal.ask('Do you want to continue anyway? (y/N) '))) {
+        context.print('Nothing was changed.');
+        return false;
+    }
+    return true;
+}
+
+/** Asks which of several places to edit. Resolves with the chosen ones: one, or all of them. */
+async function askWhich(context: Context, candidates: readonly string[]): Promise<string[]> {
+    for (;;) {
+        const answer = (await context.environment.terminal.ask(`Which one should get the agent? Type a number from 1 to ${candidates.length}, or a for all of them: `)).trim().toLowerCase();
+        if (answer === 'a' || answer === 'all') return [...candidates];
+        const chosen = /^\d+$/.test(answer) ? candidates[Number(answer) - 1] : undefined;
+        if (chosen !== undefined) return [chosen];
+    }
+}
+
+function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>, packageCommand: string | null): void {
+    context.print('');
+    context.print('The change (the key is written as pk_… until you sign in):');
+    context.print('');
+    for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
+    for (const file of plan.leftOut) context.print(`Left as it is: ${file.path} (${file.why}).`);
+    if (packageCommand !== null) context.print(`It also adds the package ${plan.packageName} (${packageCommand}).`);
+}
+
+/** Step 5, second half: which of the two shapes goes on this website. Null when none can. */
+async function chooseChannel(context: Context, agent: AgentAnswer): Promise<Channel | null> {
+    const { terminal, options } = context.environment;
+    const on: Record<Channel, boolean> = { bubble: agent.channels.bubble.on, center: agent.channels.center.on };
+    if (!on.bubble && !on.center) {
+        context.print('Neither the chat bubble nor Center stage is switched on for this agent. Switch one on in Ronza Chat, then run the command again.');
+        context.print(troubleshootingAddress(context, 'channel_off'));
+        return null;
+    }
+    if (options.channel !== null) {
+        if (on[options.channel]) return options.channel;
+        context.print(`You asked for ${CHANNEL_NAMES[options.channel]} (--channel ${options.channel}), and it is switched off for this agent. Switch it on in Ronza Chat, or run the command without --channel.`);
+        context.print(troubleshootingAddress(context, 'channel_off'));
+        return null;
+    }
+    if (!on.bubble || !on.center) return on.bubble ? 'bubble' : 'center';
+    if (!terminal.interactive) {
+        context.print('Both the chat bubble and Center stage are switched on for this agent. Using the chat bubble. For Center stage, run the command with --channel center.');
+        return 'bubble';
+    }
+    context.print('This agent has both the chat bubble and Center stage switched on.');
+    context.print('  1. The chat bubble');
+    context.print('  2. Center stage');
+    for (;;) {
+        const answer = (await terminal.ask('Which one goes on this website? Type 1 or 2: ')).trim();
+        if (answer === '1') return 'bubble';
+        if (answer === '2') return 'center';
+    }
+}
+
+type WaitOutcome = 'seen' | 'refused' | 'not-seen' | 'failed';
+
+/** Step 7: watches for up to 10 minutes for the agent to start, or to be refused, on any website. */
+async function waitForTheAgent(context: Context, accessToken: string): Promise<WaitOutcome> {
+    const { http, clock } = context.environment;
+    const watch = await startWatch(http, context.apiUrl, accessToken);
+    if (!watch.ok) {
+        context.print(`Could not watch for the agent: ${watch.problem}`);
+        return 'failed';
+    }
+    const waitSeconds = Math.min(watch.value, LONGEST_WAIT_SECONDS);
+    const minutes = Math.max(1, Math.round(waitSeconds / 60));
+    context.print('');
+    context.print('Start your website and open a page.');
+    context.print(`Waiting up to ${minutes} minutes for the agent to load there. Ctrl+C stops the wait and keeps the change.`);
+
+    const deadline = clock.now() + waitSeconds * 1000;
+    let failuresInARow = 0;
+    while (clock.now() < deadline) {
+        const sightings = await readSightings(http, context.apiUrl, accessToken);
+        if (!sightings.ok) {
+            failuresInARow += 1;
+            if (sightings.unauthorized || failuresInARow >= 3) {
+                context.print(`Stopped watching for the agent: ${sightings.problem}`);
+                return 'failed';
+            }
+        } else {
+            failuresInARow = 0;
+            const seen = sightings.value.find((sighting) => sighting.kind === 'seen');
+            if (seen) {
+                context.print(`Seen on ${printable(seen.origin)}. The agent is installed.`);
+                return 'seen';
+            }
+            const refused = sightings.value.find((sighting) => sighting.kind === 'refused');
+            if (refused) {
+                const code = refused.code !== undefined && /^[a-z_]{1,40}$/.test(refused.code) ? refused.code : null;
+                context.print(`The agent was refused on ${printable(refused.origin)}${code === null ? '.' : `: ${code}`}`);
+                context.print(code !== null && REFUSAL_SENTENCES[code] ? REFUSAL_SENTENCES[code] : 'The agent could not start there.');
+                context.print(troubleshootingAddress(context, code));
+                return 'refused';
+            }
+        }
+        await clock.sleep(SIGHTINGS_EVERY_MILLISECONDS);
+    }
+    context.print(`The agent was not seen loading within ${minutes} minutes. The change is in your files all the same.`);
+    context.print('To see why: open your website, open the browser\'s console (F12, or Option+Command+J on a Mac), and look for a line that starts with [ronza].');
+    context.print('Typing Ronza(\'debug\') in the console prints a checklist.');
+    context.print(troubleshootingAddress(context, null));
+    return 'not-seen';
+}
+
+/**
+ * Steps 5 and 8 around `work`: signs in with the device flow, runs `work` with the token, and revokes the token
+ * whatever `work` does. The token and the device code are never printed.
+ */
+async function signedIn(context: Context, work: (accessToken: string) => Promise<number>): Promise<number> {
+    const { environment } = context;
+    const { terminal, http, env } = environment;
+
+    const started = await requestDeviceAuthorization(http, context.apiUrl);
+    if (!started.ok) {
+        context.print(started.problem);
+        return EXIT_CODE.failed;
+    }
+    const { authorization } = started;
+    // Over SSH, in CI, or with no terminal there is no browser of this person's to open: the address carries the code.
+    const cannotOpenABrowser = !terminal.interactive || Boolean(env.SSH_TTY || env.SSH_CONNECTION || env.SSH_CLIENT || env.CI);
+    context.print('');
+    if (cannotOpenABrowser) {
+        context.print('Sign in to Ronza to choose the agent. Open this address in a browser:');
+        context.print(`  ${authorization.verificationAddressWithCode}`);
+        context.print(`and check that the page shows the code ${authorization.userCode}.`);
+    } else {
+        context.print('Sign in to Ronza to choose the agent.');
+        context.print(`First copy your one-time code: ${authorization.userCode}`);
+        await terminal.ask(`Press Enter to open ${authorization.verificationAddress} in your browser...`);
+        if (!(await environment.openBrowser(authorization.verificationAddress))) {
+            context.print(`Could not open a browser. Open this address yourself: ${authorization.verificationAddress}`);
+        }
+    }
+    context.print('Waiting for you to approve it there...');
+
+    const token = await waitForToken(http, context.apiUrl, authorization, environment.clock);
+    if (token.kind === 'denied') {
+        context.print('The sign-in was denied in the browser. Nothing was changed.');
+        return EXIT_CODE.failed;
+    }
+    if (token.kind === 'expired') {
+        context.print('The code expired before it was approved. Nothing was changed. Run the command again for a new code.');
+        return EXIT_CODE.failed;
+    }
+    if (token.kind === 'failed') {
+        context.print(`${token.problem} Nothing was changed.`);
+        return EXIT_CODE.failed;
+    }
+
+    // From here on a token exists. It is revoked on every way out: the end of the work, an error in it, or Ctrl+C.
+    const { accessToken } = token;
+    let revoked = false;
+    async function revoke(): Promise<void> {
+        if (revoked) return;
+        revoked = true;
+        await revokeToken(http, context.apiUrl, accessToken);
+    }
+    environment.onToken?.(revoke);
+    try {
+        return await work(accessToken);
+    } finally {
+        await revoke();
+        environment.onToken?.(null);
+    }
+}
+
+function whatIsLeft(context: Context, changedFiles: readonly string[], rule: RuleName | null, packageCommandNotRun: string | null): void {
+    context.print('');
+    if (changedFiles.length > 0) {
+        context.print('Files changed:');
+        for (const file of changedFiles) context.print(`  ${file}`);
+        context.print('What is left for you:');
+        if (packageCommandNotRun !== null) context.print(`  - Add the package: ${packageCommandNotRun}`);
+        context.print('  - Commit the change. The installer never commits, pushes or deploys.');
+    } else {
+        context.print('No file was changed.');
+        context.print('What is left for you:');
+    }
+    context.print(`  - If your visitors sign in on your website: the section "Sign a visitor in" of the guide, ${guideAddress(context, rule === null ? null : guideOfRule(rule))}`);
+}
+
+function exitCodeOfWait(outcome: WaitOutcome): number {
+    return outcome === 'refused' || outcome === 'failed' ? EXIT_CODE.failed : EXIT_CODE.done;
+}
+
+export async function runInstaller(environment: RunEnvironment): Promise<number> {
+    const { options, terminal } = environment;
+    const print = (text: string = '') => terminal.print(text);
+
+    const apiUrl = baseAddress(environment.env.RONZA_API_URL, DEFAULT_API_URL);
+    const siteUrl = baseAddress(environment.env.RONZA_SITE_URL, DEFAULT_SITE_URL);
+    if (apiUrl === null || siteUrl === null) {
+        print('RONZA_API_URL and RONZA_SITE_URL must be http or https addresses.');
+        return EXIT_CODE.failed;
+    }
+    const folder = path.resolve(environment.currentFolder, options.dir ?? '.');
+    const context: Context = { environment, folder, apiUrl, siteUrl, print };
+
+    // 1. Look at the project.
+    print(`Ronza installer ${INSTALLER_VERSION}`);
+    print(`Project: ${folder}`);
+    const reading = readProject(folder);
+    if (!reading.ok) {
+        print(reading.problem);
+        return EXIT_CODE.failed;
+    }
+
+    // 2. Git.
+    const git = environment.readGitState(folder);
+    if (!(await gitAllowsTheRun(context, git))) return EXIT_CODE.failed;
+    const repositoryRoot = git.kind === 'not-a-repository' ? null : git.root;
+
+    // 3. What is it built with? Is the agent there already?
+    const installedIn = findExistingInstall(folder);
+    if (installedIn.length > 0) {
+        const shown = installedIn.slice(0, 5).join(', ') + (installedIn.length > 5 ? ` and ${installedIn.length - 5} more` : '');
+        print(`The agent is already installed in this project (${shown}). Nothing was changed.`);
+        if (!options.wait || options.dryRun) return EXIT_CODE.done;
+        return signedIn(context, async (accessToken) => {
+            const outcome = await waitForTheAgent(context, accessToken);
+            whatIsLeft(context, [], null, null);
+            return exitCodeOfWait(outcome);
+        });
+    }
+
+    const recognition = options.framework !== null ? { kind: 'rule' as const, rule: options.framework } : recognise(reading.project);
+    if (recognition.kind === 'named') {
+        return notRecognised(context, `This looks like a ${recognition.name} project. This version of the installer does not edit ${recognition.name} projects.`, recognition.guide);
+    }
+    if (recognition.kind === 'unknown') {
+        return notRecognised(context, 'The installer does not recognise what this project is built with.', 'coding-assistant');
+    }
+    const rule = recognition.rule;
+    print(`Found: ${RULE_TITLES[rule]}.`);
+
+    const previewValues = PREVIEW_VALUES[options.channel ?? 'bubble'];
+    let chosen: string[] | undefined;
+    let plan = planRule(rule, folder, previewValues);
+    if (plan.kind === 'choose') {
+        print(plan.what);
+        plan.candidates.forEach((candidate, index) => print(`  ${index + 1}. ${candidate}`));
+        if (!terminal.interactive) {
+            print('The installer cannot tell which one is right, and there is no terminal to ask in. Nothing was changed. Run the command in a terminal to choose.');
+            return EXIT_CODE.failed;
+        }
+        chosen = await askWhich(context, plan.candidates);
+        plan = planRule(rule, folder, previewValues, chosen);
+    }
+    if (plan.kind !== 'changes') {
+        const why = plan.kind === 'does-not-apply' ? plan.why : plan.what;
+        return notRecognised(context, `This looks like ${RULE_TITLES[rule]}, but the installer found no exact place for the change. ${why}`, guideOfRule(rule) ?? 'coding-assistant');
+    }
+
+    // 4. Show the change and ask.
+    const packageCommand = plan.packageName === null ? null : addPackageCommand(detectPackageManager(folder, repositoryRoot), plan.packageName);
+    const packageCommandText = packageCommand === null ? null : `${packageCommand.command} ${packageCommand.args.join(' ')}`;
+    showChange(context, plan, packageCommandText);
+    if (options.dryRun) {
+        print('Dry run: nothing was changed.');
+        return EXIT_CODE.done;
+    }
+    if (!options.yes) {
+        if (!terminal.interactive) {
+            print('Nothing was changed. To make this change, run the command again with --yes.');
+            return EXIT_CODE.failed;
+        }
+        if (!isYes(await terminal.ask('Make this change? (y/N) '))) {
+            print('Nothing was changed.');
+            return EXIT_CODE.failed;
+        }
+    }
+
+    // 5 to 8.
+    return signedIn(context, async (accessToken) => {
+        const agent = await readAgent(environment.http, apiUrl, accessToken);
+        if (!agent.ok) {
+            print(`${agent.problem} Nothing was changed.`);
+            return EXIT_CODE.failed;
+        }
+        print(`Agent: ${printable(agent.value.agent.name)}, in the workspace ${printable(agent.value.workspace.name)}.`);
+        const channel = await chooseChannel(context, agent.value);
+        if (channel === null) {
+            print('Nothing was changed.');
+            return EXIT_CODE.failed;
+        }
+        const values = installValuesFromAgent(agent.value, channel);
+        if (!values.ok) {
+            print(`${values.problem} Nothing was changed.`);
+            return EXIT_CODE.failed;
+        }
+        if (channel !== previewValues.channel) {
+            print(`${channel === 'center' ? 'Center stage' : 'The chat bubble'} it is: the line ${channel === 'center' ? 'ends in /center.js' : 'has no /center in it'}${plan.packageName === null ? '' : `, and the component ${channel === 'center' ? 'gets channel="center"' : 'gets no channel'}`}.`);
+        }
+        const finalPlan = planRule(rule, folder, values.values, chosen);
+        if (finalPlan.kind !== 'changes') {
+            print('The project changed while the installer was running. Nothing was changed. Run the command again.');
+            return EXIT_CODE.failed;
+        }
+
+        // 6. The package first (nothing of the source has changed if it fails), then the files.
+        let manifestSnapshot: FileSnapshot | null = null;
+        let packageCommandNotRun: string | null = null;
+        if (packageCommand !== null && packageCommandText !== null) {
+            if (options.packageInstall) {
+                const folders = repositoryRoot !== null && path.resolve(repositoryRoot) !== folder ? [folder, repositoryRoot] : [folder];
+                manifestSnapshot = snapshotFiles(folders.flatMap((manifestFolder) => ['package.json', ...LOCKFILE_NAMES].map((name) => path.join(manifestFolder, name))));
+                print(`Adding the package: ${packageCommandText}`);
+                if (!(await environment.runPackageManager(packageCommand.command, packageCommand.args, folder))) {
+                    manifestSnapshot.restore();
+                    print(`The package was not added: "${packageCommandText}" failed. Nothing was changed. Run it yourself to see why, or run the installer with --no-package-install.`);
+                    return EXIT_CODE.failed;
+                }
+            } else {
+                packageCommandNotRun = packageCommandText;
+                print(`The package was not added (--no-package-install). Add it yourself: ${packageCommandText}`);
+            }
+        }
+        const applied = applyChanges(folder, finalPlan.changes, environment.writeFile);
+        if (!applied.ok) {
+            manifestSnapshot?.restore();
+            print(applied.problem);
+            return EXIT_CODE.failed;
+        }
+        const changedFiles = finalPlan.changes.map((change: FileChange) => change.path);
+        print(`The agent is in ${changedFiles.join(', ')}.`);
+
+        // 7. Wait and confirm.
+        const outcome: WaitOutcome | null = options.wait ? await waitForTheAgent(context, accessToken) : null;
+
+        // 8. What is left. The token is revoked by `signedIn` on the way out.
+        whatIsLeft(context, changedFiles, rule, packageCommandNotRun);
+        return outcome === null ? EXIT_CODE.done : exitCodeOfWait(outcome);
+    });
+}

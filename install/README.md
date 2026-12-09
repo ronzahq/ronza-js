@@ -1,0 +1,89 @@
+# @ronza.ai/install
+
+Add your Ronza agent to a website's code with one command, run in the project's folder:
+
+```sh
+npx @ronza.ai/install
+```
+
+It finds what the project is built with, shows the change as a diff, and makes it after you say yes. Then it
+waits until Ronza sees the agent load on your website, and tells you.
+
+Guides for doing the same by hand: https://ronza.ai/docs/install
+
+## What a run does
+
+1. Looks at the project in the current folder (or `--dir`).
+2. Checks git. With uncommitted changes, or outside a git repository, it lists what it found and asks
+   "Do you want to continue anyway?".
+3. Recognises what the project is built with. If the agent is already there, it says so and changes nothing.
+4. Shows the change as a diff and asks for a yes. Your agent's key is written as `pk_…` at this point.
+5. Asks you to sign in to Ronza: it prints a one-time code and opens your browser, where you approve it and pick
+   the agent. If the agent has both the chat bubble and Center stage switched on, it asks which one.
+6. Adds the npm package when the project needs one, with the project's own package manager, and writes the files.
+   If anything fails, every file is put back as it was.
+7. Says "Start your website and open a page", and waits up to 10 minutes for the agent to load there. It then
+   prints `Seen on http://localhost:5173. The agent is installed.`, or the reason the agent was refused, with a
+   link to the troubleshooting guide.
+8. Ends its sign-in and lists the files it changed and what is left for you: commit the change.
+
+## What it never does
+
+- It never commits, pushes, deploys or creates a branch.
+- It never starts or builds your project.
+- It never sends a file, a file name or anything else from your project anywhere. Its only calls are the sign-in,
+  three reads about the agent you picked, and, for a project it does not recognise, one page of ronza.ai.
+- It never keeps a credential on disk. The sign-in can only read one agent's install line, lasts at most one
+  hour, lives in memory and is revoked when the run ends.
+- It never changes anything in Ronza, and it calls no AI model: the changes are fixed rules.
+
+## What it can edit
+
+| Project | Recognised by | The change |
+|---|---|---|
+| Plain HTML | `.html` pages and no framework in `package.json` | the install line above `</body>` in each page of the folder and one level down |
+| React with Vite | `vite` and `react` | adds `@ronza.ai/react`; renders `<RonzaWidget />` once in the entry file, beside the root component |
+| Next.js with an app folder | `next`, and `app/layout` or `src/app/layout` | adds `@ronza.ai/react`; a new client component `ronza-chat` beside the root layout, rendered after `{children}` |
+| Astro | `astro` | the line, marked `is:inline`, above `</body>` in each layout that has a body tag |
+| Express with Pug | `express` and `pug` | the script as the last child of `body` in the layout the other templates extend |
+
+An edit is made only at an exact, expected place: one `</body>`, one `render(...)`, one `{children}`. When
+several places fit (two layouts, say), it lists them and asks.
+
+For any other project (Vue, Angular, Next.js with a pages folder, Nuxt, SvelteKit, Remix, Gatsby and the rest) it
+changes nothing: it prints the address of the matching guide and a prompt for your coding assistant.
+
+## Options
+
+```
+--dir <folder>          the project's folder (default: the current folder)
+--framework <name>      skip the detection: html, react-vite, nextjs, astro, express-pug
+--channel <name>        bubble or center, when the agent has both switched on
+--dry-run               show the change and stop; needs no sign-in
+--yes                   make the change without asking
+--ignore-git-changes    go on when the project has uncommitted changes
+--no-wait               do not wait for the agent to load on your website
+--no-package-install    print the package manager's command instead of running it
+--version, --help
+```
+
+Exit code 0: installed, or already installed. 1: an error, a no, or the agent was refused. 2: the project was not
+recognised.
+
+### With no terminal
+
+When nothing can be asked (a script, a coding assistant, CI), the installer never guesses:
+
+- with uncommitted changes it stops, unless `--ignore-git-changes` is given;
+- it prints the diff and stops, unless `--yes` (or `--dry-run`) is given;
+- for the sign-in it prints an address that carries the code and opens no browser. A person still has to open it
+  and approve. The same happens over SSH;
+- when several places fit, it prints them and changes nothing.
+
+## Requirements
+
+Node 18 or newer. The package has no dependency: the program is one file.
+
+## License
+
+MIT. See [LICENSE](./LICENSE).

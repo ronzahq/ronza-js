@@ -1,0 +1,15 @@
+{
+    "name": "ronza-install-test-express-pug",
+    "version": "0.0.0",
+    "private": true,
+    "description": "An Express website with Pug templates, without the Ronza agent: the installer's test project for its Express and Pug rule.",
+    "license": "MIT",
+    "type": "module",
+    "scripts": {
+        "start": "node server.js"
+    },
+    "dependencies": {
+        "express": "5.2.1",
+        "pug": "3.0.4"
+    }
+}
