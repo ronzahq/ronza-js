@@ -21,8 +21,9 @@ Guides for doing the same by hand: https://ronza.ai/docs/install
 5. Asks you to sign in to Ronza: it prints a one-time code and opens your browser, where you approve it and pick
    the agent. If the agent has both the chat bubble and Center stage switched on, it asks which one.
 6. Adds the npm package when the project needs one, with the project's own package manager, and writes the files.
-   The command is shown with the diff, and it runs no install scripts (`--ignore-scripts`; `--mode=skip-build`
-   for yarn 2 and later). If anything fails, or you press Ctrl+C before it is done, every file is put back as it
+   The command is shown with the diff, and it runs no install scripts (`--ignore-scripts`; for yarn 3 and later,
+   `YARN_ENABLE_SCRIPTS=false yarn add --mode=skip-build`; with yarn 2, which has no such way, the command is left
+   to you). If anything fails, or you press Ctrl+C before it is done, every file is put back as it
    was, `package.json` and the lockfile included.
 7. Says "Start your website and open a page", and waits up to 10 minutes for the agent to load there. It then
    prints `Seen on http://localhost:5173. The agent is installed.`, or the reason the agent was refused, with a

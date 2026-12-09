@@ -105,8 +105,9 @@ async function run(folder: string, args: string[], setup: RunSetup = {}): Promis
             opened.push(address);
             return true;
         },
-        async runPackageManager(command, commandArguments, commandFolder, onStarted) {
-            commands.push(`${command} ${commandArguments.join(' ')}`);
+        async runPackageManager(command, commandArguments, commandFolder, onStarted, commandEnvironment) {
+            // Written as the installer shows it: the settings it runs the command with, then the command.
+            commands.push([...Object.entries(commandEnvironment).map(([name, value]) => `${name}=${value}`), command, ...commandArguments].join(' '));
             if (setup.slowPackageManager) {
                 const stopped = new Promise<void>((resolve) => onStarted(resolve));
                 return setup.slowPackageManager({ folder: commandFolder, stopped, interrupt: interruptNow });
@@ -924,22 +925,47 @@ describe('the command that adds the package', () => {
         expect(outcome.output).toContain('install scripts');
     });
 
-    it('follows the project\'s yarn: --ignore-scripts for yarn 1, --mode=skip-build for yarn 2 and later', async () => {
-        function yarnProject(files: Record<string, string>): string {
-            const folder = copyOfTestProject('react-vite');
-            rmSync(path.join(folder, 'pnpm-lock.yaml'));
-            write(folder, 'yarn.lock', '');
-            for (const [file, content] of Object.entries(files)) write(folder, file, content);
-            return folder;
-        }
+    function yarnProject(files: Record<string, string>): string {
+        const folder = copyOfTestProject('react-vite');
+        rmSync(path.join(folder, 'pnpm-lock.yaml'));
+        write(folder, 'yarn.lock', '');
+        for (const [file, content] of Object.entries(files)) write(folder, file, content);
+        return folder;
+    }
+
+    it('for yarn 1 is yarn add --ignore-scripts', async () => {
         const classic = await run(yarnProject({ 'yarn.lock': '# yarn lockfile v1\n' }), ['--yes', '--no-wait'], { interactive: false });
         expect(classic.commands).toEqual(['yarn add --ignore-scripts @ronza.ai/react']);
-        const berry = await run(yarnProject({ '.yarnrc.yml': 'nodeLinker: node-modules\n' }), ['--yes', '--no-wait'], { interactive: false });
-        expect(berry.commands).toEqual(['yarn add --mode=skip-build @ronza.ai/react']);
-        const asked = await run(yarnProject({}), ['--yes', '--no-wait'], { interactive: false, yarnVersion: '3.6.4' });
-        expect(asked.commands).toEqual(['yarn add --mode=skip-build @ronza.ai/react']);
         const silent = await run(yarnProject({}), ['--yes', '--no-wait'], { interactive: false, yarnVersion: null });
         expect(silent.commands).toEqual(['yarn add --ignore-scripts @ronza.ai/react']);
+    });
+
+    it('for yarn 3 and later is shown and run with the setting that switches scripts off, and the mode that skips the build', async () => {
+        const expected = 'YARN_ENABLE_SCRIPTS=false yarn add --mode=skip-build @ronza.ai/react';
+        const byLockfile = await run(yarnProject({ 'yarn.lock': '__metadata:\n  version: 8\n' }), ['--no-wait'], { answers: ['y', ''] });
+        expect(byLockfile.exitCode, byLockfile.output).toBe(0);
+        expect(byLockfile.commands).toEqual([expected]);
+        // Shown whole, setting included, before the yes.
+        expect(byLockfile.output).toContain(`  ${expected}`);
+        expect(byLockfile.output.indexOf(`  ${expected}`)).toBeLessThan(byLockfile.output.indexOf('Make this change?'));
+        const asked = await run(yarnProject({ '.yarnrc.yml': 'nodeLinker: node-modules\n' }), ['--yes', '--no-wait'], { interactive: false, yarnVersion: '3.6.4' });
+        expect(asked.commands).toEqual([expected]);
+        const byField = await run(yarnProject({ 'package.json': JSON.stringify({ packageManager: 'yarn@4.5.1', dependencies: { react: '18.3.1' }, devDependencies: { vite: '6.4.3' } }) }), ['--yes', '--no-wait'], { interactive: false });
+        expect(byField.commands).toEqual([expected]);
+    });
+
+    it('for yarn 2 is not run: the files are changed, and the command is left to the person, with the reason', async () => {
+        const yarn2Projects: Array<Record<string, string>> = [{ 'yarn.lock': '__metadata:\n  version: 4\n' }, { '.yarnrc.yml': 'nodeLinker: node-modules\n' }];
+        for (const files of yarn2Projects) {
+            const folder = yarnProject(files);
+            const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''], yarnVersion: null });
+            expect(outcome.exitCode, outcome.output).toBe(0);
+            expect(outcome.commands).toEqual([]);
+            expect(outcome.output.indexOf('yarn 2')).toBeLessThan(outcome.output.indexOf('Make this change?'));
+            expect(outcome.output).toContain('Add the package: yarn add @ronza.ai/react');
+            expect(outcome.output).not.toContain('YARN_ENABLE_SCRIPTS');
+            expect(readFileSync(path.join(folder, 'src/main.tsx'), 'utf8')).toContain(`<RonzaWidget agentKey="${TEST_KEY}" />`);
+        }
     });
 });
 

@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -284,6 +284,27 @@ describe('the built file, stopped by a signal', () => {
             expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
         }, 30_000);
     }
+
+    it('runs yarn 4 with scripts switched off in its environment', async () => {
+        const stand = emptyTemporaryFolder();
+        mkdirSync(path.join(stand, 'bin'));
+        const seenFile = path.join(stand, 'seen');
+        writeFileSync(path.join(stand, 'bin', 'yarn'), [
+            '#!/usr/bin/env node',
+            `require("fs").writeFileSync(${JSON.stringify(seenFile)}, JSON.stringify({ arguments: process.argv.slice(2), setting: process.env.YARN_ENABLE_SCRIPTS || null }));`,
+            '',
+        ].join('\n'));
+        chmodSync(path.join(stand, 'bin', 'yarn'), 0o755);
+        const folder = copyOfTestProject('react-vite');
+        rmSync(path.join(folder, 'pnpm-lock.yaml'));
+        writeFileSync(path.join(folder, 'yarn.lock'), '__metadata:\n  version: 8\n');
+        const outcome = await runCli(['--dir', folder, '--yes', '--ignore-git-changes', '--no-wait'], {
+            env: { RONZA_API_URL: standIn.url, RONZA_SITE_URL: standIn.url, PATH: `${path.join(stand, 'bin')}${path.delimiter}${process.env.PATH ?? ''}` },
+        });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).toContain('YARN_ENABLE_SCRIPTS=false yarn add --mode=skip-build @ronza.ai/react');
+        expect(JSON.parse(readFileSync(seenFile, 'utf8'))).toEqual({ arguments: ['add', '--mode=skip-build', '@ronza.ai/react'], setting: 'false' });
+    }, 30_000);
 
     it('a second Ctrl+C while it cleans up skips neither the restore nor the revoke', async () => {
         standIn.script.revokeDelayMilliseconds = 600;

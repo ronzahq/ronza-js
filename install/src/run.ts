@@ -8,8 +8,9 @@ import { INSTALLER_VERSION, type HttpClient } from './http.ts';
 import { readAgent, readSightings, startWatch } from './install-api.ts';
 import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer, type Channel } from './install-values.ts';
 import {
-    addPackageCommand, findExistingInstall, findPackageManager, foldersUpTo, guideOfRule, LOCKFILE_NAMES, readProject, recognise, RULE_TITLES, yarnMajorVersion,
-    type GuideSlug, type RuleName,
+    addPackageCommand, findExistingInstall, findPackageManager, foldersUpTo, guideOfRule, LOCKFILE_NAMES, packageCommandText, readProject, recognise, RULE_TITLES,
+    yarnMajorVersion,
+    type GuideSlug, type PackageCommand, type RuleName,
 } from './project.ts';
 import { planRule, type FileChange, type RulePlan } from './rules.ts';
 import { requestDeviceAuthorization, revokeToken, waitForToken, type Clock } from './sign-in.ts';
@@ -41,9 +42,9 @@ export interface RunEnvironment {
     readonly openBrowser: (address: string) => Promise<boolean>;
     /**
      * Runs the package manager in the project's folder. Resolves with whether it succeeded. `onStarted` is handed
-     * a function that stops it, for a run that is interrupted.
+     * a function that stops it, for a run that is interrupted. `settings` are environment variables for the command.
      */
-    readonly runPackageManager: (command: string, args: readonly string[], folder: string, onStarted: (stop: () => void) => void) => Promise<boolean>;
+    readonly runPackageManager: (command: string, args: readonly string[], folder: string, onStarted: (stop: () => void) => void, settings: Readonly<Record<string, string>>) => Promise<boolean>;
     /** What `yarn --version` prints in the project's folder, or null. Asked only when the project's files do not say. */
     readonly askYarnVersion?: (folder: string) => string | null;
     readonly writeFile?: FileWriter;
@@ -189,16 +190,20 @@ async function askWhich(context: Context, candidates: readonly string[]): Promis
     }
 }
 
-function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>, packageCommand: string | null): void {
+function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>, packageCommand: PackageCommand | null): void {
     context.print('');
     context.print('The change (the key is written as pk_… until you sign in):');
     context.print('');
     for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
     for (const file of plan.leftOut) context.print(`Left as it is: ${shown(file.path)} (${shown(file.why)}).`);
-    if (packageCommand !== null) {
-        // The exact command, before the yes. Its switch keeps every install script from running.
+    if (packageCommand !== null && packageCommand.runs) {
+        // The exact command, with its settings, before the yes. It is made so that no install script runs.
         context.print(`It also adds the package ${plan.packageName}, by running this command in the project's folder (no install scripts are run):`);
-        context.print(`  ${packageCommand}`);
+        context.print(`  ${packageCommandText(packageCommand)}`);
+        context.print('');
+    } else if (packageCommand !== null) {
+        context.print(`The change needs the package ${plan.packageName}. This project uses yarn 2, which cannot add a package without running the project's own install scripts, so the installer will not run it. After the change, add the package yourself:`);
+        context.print(`  ${packageCommandText(packageCommand)}`);
         context.print('');
     }
 }
@@ -480,13 +485,13 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
 
     // 4. Show the change and ask.
     const packageManager = findPackageManager(folder, repositoryRoot);
-    let packageCommand: { command: string; args: string[] } | null = null;
+    let packageCommand: PackageCommand | null = null;
     if (plan.packageName !== null) {
         const yarnMajor = packageManager.manager === 'yarn' ? yarnMajorVersion(folder, repositoryRoot, () => environment.askYarnVersion?.(folder) ?? null) : 1;
         packageCommand = addPackageCommand(packageManager.manager, plan.packageName, yarnMajor);
     }
-    const packageCommandText = packageCommand === null ? null : `${packageCommand.command} ${packageCommand.args.join(' ')}`;
-    showChange(context, plan, packageCommandText);
+    const commandShown = packageCommand === null ? null : packageCommandText(packageCommand);
+    showChange(context, plan, packageCommand);
     if (options.dryRun) {
         print('Dry run: nothing was changed.');
         return EXIT_CODE.done;
@@ -557,8 +562,8 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         }
 
         let packageCommandNotRun: string | null = null;
-        if (packageCommand !== null && packageCommandText !== null) {
-            if (options.packageInstall) {
+        if (packageCommand !== null && commandShown !== null) {
+            if (options.packageInstall && packageCommand.runs) {
                 // package.json and the lockfiles, in every folder the package manager may write to: from the project
                 // up to the top of the repository, or up to the folder that holds the lockfile if that is higher.
                 const tops = [repositoryRoot, packageManager.lockfileFolder]
@@ -567,7 +572,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
                     .sort((first, second) => first.length - second.length);
                 const manifestFolders = foldersUpTo(folder, tops[0] ?? null);
                 change.manifests = snapshotFiles(manifestFolders.flatMap((manifestFolder) => ['package.json', ...LOCKFILE_NAMES].map((name) => path.join(manifestFolder, name))));
-                print(`Adding the package: ${packageCommandText}`);
+                print(`Adding the package: ${commandShown}`);
                 // A package manager that cannot even be started is a failure like one that exits with an error.
                 let added = false;
                 let why = '';
@@ -579,7 +584,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
                 try {
                     added = await environment.runPackageManager(packageCommand.command, packageCommand.args, folder, (stop) => {
                         change.stopPackageManager = stop;
-                    });
+                    }, packageCommand.env);
                 } catch (error) {
                     why = ` (${error instanceof Error ? error.message : String(error)})`;
                 } finally {
@@ -591,12 +596,12 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
                 if (!added) {
                     change.manifests.restore();
                     interruption.rollback = null;
-                    print(`The package was not added: "${packageCommandText}" failed${why}. Nothing was changed. Run it yourself to see why, or run the installer with --no-package-install.`);
+                    print(`The package was not added: "${commandShown}" failed${why}. Nothing was changed. Run it yourself to see why, or run the installer with --no-package-install.`);
                     return EXIT_CODE.failed;
                 }
             } else {
-                packageCommandNotRun = packageCommandText;
-                print(`The package was not added (--no-package-install). Add it yourself: ${packageCommandText}`);
+                packageCommandNotRun = commandShown;
+                print(`The package was not added${options.packageInstall ? '' : ' (--no-package-install)'}. Add it yourself: ${commandShown}`);
             }
         }
         const applied = applyChanges(folder, finalPlan.changes, environment.writeFile);

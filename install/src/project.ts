@@ -240,10 +240,12 @@ export function detectPackageManager(folder: string, repositoryRoot: string | nu
 }
 
 /**
- * Which yarn the project uses: 1 (classic), or 2 and later. The two take different switches. Read from the project,
- * nearest folder first: the `packageManager` field of package.json (`yarn@4.5.1`), a `.yarnrc.yml` (only yarn 2 and
- * later read one), the lockfile's own format; and only when none of those says, from `yarn --version` (`askYarn`).
- * Yarn 1 when nothing answers.
+ * Which yarn the project uses: its major version. Yarn 1, 2, and 3 and later each need something different to add
+ * a package without running scripts. Read from the project, nearest folder first: the `packageManager` field of
+ * package.json (`yarn@4.5.1`); then the lockfile's own format (`# yarn lockfile v1` is yarn 1; `__metadata` with
+ * version 4 or lower is yarn 2, 5 to 7 is yarn 3, 8 and above is yarn 4). When only a `.yarnrc.yml` says that it is
+ * not yarn 1, or nothing says anything, `yarn --version` is asked (`askYarn`); when that does not answer, the
+ * oldest it can be: 2 with a `.yarnrc.yml`, otherwise 1.
  */
 export function yarnMajorVersion(folder: string, repositoryRoot: string | null, askYarn: () => string | null): number {
     const folders = foldersUpTo(folder, repositoryRoot);
@@ -256,23 +258,47 @@ export function yarnMajorVersion(folder: string, repositoryRoot: string | null, 
             // No package.json here, or not JSON: the next source.
         }
     }
-    if (folders.some((current) => existsSync(path.join(current, '.yarnrc.yml')))) return 2;
     for (const current of folders) {
         const lockfile = readText(path.join(current, 'yarn.lock'));
         if (lockfile === null) continue;
-        if (/^__metadata:/m.test(lockfile)) return 2;
+        const format = /^__metadata:\s*\r?\n\s+version: (\d+)/m.exec(lockfile);
+        if (format) return Number(format[1]) >= 8 ? 4 : Number(format[1]) >= 5 ? 3 : 2;
         if (lockfile.includes('# yarn lockfile v1')) return 1;
     }
+    const notYarn1 = folders.some((current) => existsSync(path.join(current, '.yarnrc.yml')));
     const answered = /^(\d+)\./.exec((askYarn() ?? '').trim());
-    return answered ? Number(answered[1]) : 1;
+    const oldestItCanBe = notYarn1 ? 2 : 1;
+    return answered ? Math.max(Number(answered[1]), oldestItCanBe) : oldestItCanBe;
+}
+
+export interface PackageCommand {
+    readonly command: string;
+    readonly args: string[];
+    /** Settings the command is run with, as environment variables. */
+    readonly env: Record<string, string>;
+    /** False when this package manager has no way to add a package without running scripts: the command is then shown to the person and never run. */
+    readonly runs: boolean;
 }
 
 /**
- * The command that adds a package, with the switch that keeps every install script from running: the project's own
- * and its packages'. The installer adds one package; it never starts or builds anything of the project.
- * npm, pnpm, bun and yarn 1 take `--ignore-scripts`; yarn 2 and later take `--mode=skip-build`.
+ * The command that adds a package, made so that no install script runs: neither the packages' nor the project's
+ * own. The installer adds one package; it never starts or builds anything of the project.
+ *
+ *   - npm, pnpm, bun and yarn 1: `--ignore-scripts`.
+ *   - yarn 3 and later: the setting `enableScripts` switched off through its environment variable
+ *     (`YARN_ENABLE_SCRIPTS=false`), which keeps the packages' scripts from running, and `--mode=skip-build`, which
+ *     skips the build step altogether. Both, because yarn's documentation says of the setting that a workspace's
+ *     own postinstall scripts are still run with it.
+ *   - yarn 2: it reads the same setting, with the same exception for the project's own scripts, and its `add` has
+ *     no way to skip the build. So there is no command the installer may run; it shows `yarn add` for the person.
  */
-export function addPackageCommand(manager: PackageManager, packageName: string, yarnMajor: number = 1): { command: string; args: string[] } {
-    const withoutScripts = manager === 'yarn' && yarnMajor >= 2 ? '--mode=skip-build' : '--ignore-scripts';
-    return { command: manager, args: [manager === 'npm' ? 'install' : 'add', withoutScripts, packageName] };
+export function addPackageCommand(manager: PackageManager, packageName: string, yarnMajor: number = 1): PackageCommand {
+    if (manager === 'yarn' && yarnMajor === 2) return { command: 'yarn', args: ['add', packageName], env: {}, runs: false };
+    if (manager === 'yarn' && yarnMajor >= 3) return { command: 'yarn', args: ['add', '--mode=skip-build', packageName], env: { YARN_ENABLE_SCRIPTS: 'false' }, runs: true };
+    return { command: manager, args: [manager === 'npm' ? 'install' : 'add', '--ignore-scripts', packageName], env: {}, runs: true };
+}
+
+/** The command as it is shown: its settings first, the way a shell takes them (`YARN_ENABLE_SCRIPTS=false yarn add ...`). */
+export function packageCommandText(command: PackageCommand): string {
+    return [...Object.entries(command.env).map(([name, value]) => `${name}=${value}`), command.command, ...command.args].join(' ');
 }

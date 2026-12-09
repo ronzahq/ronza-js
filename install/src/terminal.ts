@@ -114,16 +114,19 @@ export function windowsCommandLine(command: string, args: readonly string[]): st
 
 /**
  * Runs the package manager in the project's folder, with its output in the person's terminal. Resolves with whether
- * it succeeded. `onStarted` is handed a function that stops it, for a run that is interrupted.
+ * it succeeded. `onStarted` is handed a function that stops it, for a run that is interrupted. `settings` are
+ * environment variables for this command alone.
  */
-export function runInFolder(command: string, args: readonly string[], folder: string, onStarted?: (stop: () => void) => void): Promise<boolean> {
+export function runInFolder(command: string, args: readonly string[], folder: string, onStarted?: (stop: () => void) => void, settings: Readonly<Record<string, string>> = {}): Promise<boolean> {
     return new Promise((resolve) => {
         try {
+            // `settings` are the command's own, as environment variables, on top of the person's environment.
+            const env = { ...process.env, ...settings };
             // On Windows the package managers are .cmd files, which only a shell can start. The shell is given one
             // command line (the installer's own fixed words, quoted where needed), never a list for it to join.
             const child = process.platform === 'win32'
-                ? spawn(windowsCommandLine(command, args), { cwd: folder, stdio: 'inherit', shell: true })
-                : spawn(command, [...args], { cwd: folder, stdio: 'inherit' });
+                ? spawn(windowsCommandLine(command, args), { cwd: folder, stdio: 'inherit', shell: true, env })
+                : spawn(command, [...args], { cwd: folder, stdio: 'inherit', env });
             onStarted?.(() => {
                 child.kill('SIGTERM');
             });
