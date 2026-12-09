@@ -10,7 +10,7 @@ import { addScriptToPugBody, countPugBodies, declaresPugBlocks, pugExtendsTarget
  * The five rules. Each one works out the change for a project and writes nothing: the result is the list of files
  * with their text before and after, which is shown as a diff and written only after a yes.
  *
- * A rule edits only at an exact, expected place (one closing body tag, one `render(...)`, one `{children}`). When
+ * A rule edits only at an exact, expected place (one closing body tag, one `render(...)`, one `<body>` element). When
  * the place is not there, the rule does not apply and the project is treated as not recognised.
  */
 
@@ -192,8 +192,9 @@ function nextLayoutChange(folder: string, layout: string, source: string, values
             ok: false,
             why: {
                 'not-readable-as-code': 'it could not be read as code',
-                'children-not-rendered': 'it does not render {children}',
-                'children-rendered-several-times': 'it renders {children} more than once',
+                'no-body-element': 'it renders no body element of its own: the body comes from another component',
+                'several-body-elements': 'it has more than one body element',
+                'body-closes-itself': 'it has a body element that closes itself, with nothing inside to add to',
             }[result.reason],
         };
     }
@@ -208,8 +209,8 @@ function nextLayoutChange(folder: string, layout: string, source: string, values
 }
 
 /**
- * Next.js with an app folder: the package, a new client component beside the root layout, rendered after
- * `{children}`. The root layout is the layout file that renders the `<html>` element, in whatever folder of the app
+ * Next.js with an app folder: the package, a new client component beside the root layout, rendered as the last
+ * child of its `<body>` element. The root layout is the layout file that renders the `<html>` element, in whatever folder of the app
  * it is (`app/layout`, `app/[locale]/layout`, a route group). An app whose route groups have a root layout each has
  * several: they are named, and a person says which.
  */

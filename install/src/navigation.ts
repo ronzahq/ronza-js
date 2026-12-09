@@ -26,7 +26,8 @@ interface Sign {
 const BOOSTED_LINKS = /\bhx-boost\s*=\s*["']?true/i;
 
 const SIGNS: readonly Sign[] = [
-    { name: 'swup', packages: ['swup'], script: /\bswup\b/i },
+    // @swup/astro is swup's integration for Astro: it loads swup itself, with no script tag in any page.
+    { name: 'swup', packages: ['swup', '@swup/astro'], script: /\bswup\b/i },
     // The package is @hotwired/turbo. `turbo` alone is a build tool of the same name, and is not this.
     { name: 'Turbo', packages: ['@hotwired/turbo', '@hotwired/turbo-rails'], script: /@hotwired\/turbo|\bturbo(?:\.es2017[\w-]*|\.min)?\.js/i },
     { name: 'Turbolinks', packages: ['turbolinks'], script: /\bturbolinks\b/i },

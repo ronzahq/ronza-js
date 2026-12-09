@@ -126,6 +126,22 @@ describe('plain HTML', () => {
         for (const change of changes) expect(change.after).toBe(`<!doctype html>\n<html>\n<body>\n${TEST_LINE}\n</body>\n</html>\n`);
     });
 
+    it('does not go into a folder that is a project of its own, and does not name its files', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'index.html', PAGE);
+        write(folder, 'docs/index.html', PAGE);
+        write(folder, 'angular-app/package.json', '{"name":"angular-app","dependencies":{"@angular/core":"^17.2.0"}}');
+        write(folder, 'angular-app/src/index.html', '<!doctype html>\n<html lang="en">\n  <head>\n    <base href="/">\n  </head>\n  <body>\n    <app-root></app-root>\n  </body>\n</html>\n');
+        write(folder, 'tools/widget/package.json', '{"name":"widget"}');
+        write(folder, 'tools/widget/demo/two.html', fixture('html/two-bodies.html'));
+        const plan = planRule('html', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['docs/index.html', 'index.html']);
+        expect(plan).toMatchObject({ leftOut: [], notPicked: [] });
+        // The project's own package.json does not close the project's own folder.
+        write(folder, 'package.json', '{"name":"site","devDependencies":{"prettier":"3.0.0"}}');
+        expect(changesOf(planRule('html', folder, values())).map((change) => change.path)).toEqual(['docs/index.html', 'index.html']);
+    });
+
     it('handles a hand-written website of more than 50 pages, up to 300', () => {
         const folder = emptyTemporaryFolder();
         for (let index = 0; index < 120; index += 1) write(folder, `articles/${index % 7}/page-${index}.html`, PAGE);
@@ -360,10 +376,29 @@ describe('Next.js with an app folder', () => {
         expect(planRule('nextjs', empty, values())).toEqual({ kind: 'does-not-apply', why: 'No layout file under the app folder renders the html element.' });
     });
 
-    it('does not apply when the children are not rendered exactly once, or a ronza-chat file is already there', () => {
-        const twice = emptyTemporaryFolder();
-        write(twice, 'app/layout.tsx', fixture('next/layout-two-children.tsx'));
-        expect(planRule('nextjs', twice, values())).toMatchObject({ kind: 'does-not-apply' });
+    it('puts the component where every visitor gets it when the children are inside a condition', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', '{"dependencies":{"next":"16.0.7"}}');
+        write(folder, 'app/layout.jsx', fixture('next/layout-condition.jsx'));
+        const changes = changesOf(planRule('nextjs', folder, values()));
+        expect(changes.map((change) => change.path)).toEqual(['app/layout.jsx', 'app/ronza-chat.jsx']);
+        expect(changes[0].after).toContain('        {session ? <SignedInShell>{children}</SignedInShell> : children}\n        <RonzaChat />\n      </body>');
+    });
+
+    it('names the layout and says why when its body comes from another component, closes itself, or is written twice', () => {
+        const cases: Array<[string, string]> = [
+            ['export default function RootLayout({ children }) {\n    return <html><Document>{children}</Document></html>;\n}\n', 'app/layout.jsx renders no body element of its own: the body comes from another component.'],
+            ['export default function RootLayout({ children }) {\n    return <html><body children={children} /></html>;\n}\n', 'app/layout.jsx has a body element that closes itself, with nothing inside to add to.'],
+            ['export default function RootLayout({ children, dark }) {\n    return <html>{dark ? <body className="dark">{children}</body> : <body>{children}</body>}</html>;\n}\n', 'app/layout.jsx has more than one body element.'],
+        ];
+        for (const [layout, why] of cases) {
+            const folder = emptyTemporaryFolder();
+            write(folder, 'app/layout.jsx', layout);
+            expect(planRule('nextjs', folder, values())).toEqual({ kind: 'does-not-apply', why });
+        }
+    });
+
+    it('does not apply when a ronza-chat file is already there, or there is no app folder', () => {
         const taken = copyOfTestProject('nextjs');
         write(taken, 'app/ronza-chat.tsx', 'export const somethingElse = 1;\n');
         expect(planRule('nextjs', taken, values())).toMatchObject({ kind: 'does-not-apply' });

@@ -82,6 +82,15 @@ export function nextLayouts(folder: string): string[] {
     return listFiles(folder, appFolder, { depth: 10, keep: (name) => /^layout\.(tsx|jsx|js|ts)$/.test(name), atMost: 2000 });
 }
 
+/**
+ * True when the app folder holds files of the App Router: a layout or a page, at any depth. A folder that is only
+ * called `app` (the project's own code, beside a pages folder) has none.
+ */
+function hasAppRouterFiles(folder: string): boolean {
+    const appFolder = nextAppFolder(folder);
+    return appFolder !== null && listFiles(folder, appFolder, { depth: 10, keep: (name) => /^(layout|page)\.(tsx|jsx|js|ts|mdx|md)$/.test(name), atMost: 1 }).length > 0;
+}
+
 /** Tools that build a website into a folder. With one of them in package.json, `public` is input or output of a build, not a folder of pages. */
 const BUILD_TOOLS = ['vite', 'webpack', 'webpack-cli', 'rollup', 'esbuild', 'snowpack', 'gulp', 'grunt', '@rspack/core', 'parcel', 'parcel-bundler'];
 
@@ -150,7 +159,8 @@ export const MOST_HTML_PAGES = 300;
 /**
  * The `.html` files of a plain website, at every depth. Left out, because a build writes them: the usual output
  * folders, `public` when package.json names a build tool or a generator, and, inside a git repository, every file
- * that git ignores. Which of them are whole pages is for the rule to say.
+ * that git ignores. Left out as well: a folder that is a project of its own. Which of the files are whole pages is
+ * for the rule to say.
  */
 export function htmlPages(project: Project): string[] {
     const hasBuildTool = BUILD_TOOLS.some((name) => project.dependencyNames.has(name)) || staticSiteGenerator(project) !== null;
@@ -159,6 +169,8 @@ export function htmlPages(project: Project): string[] {
         keep: (name) => HTML_PAGE.test(name),
         atMost: 5000,
         alsoSkip: hasBuildTool ? new Set(['public']) : undefined,
+        // A folder below with a package.json of its own is another project (an app kept beside the website, say).
+        stayOutOf: (folder) => isFile(path.join(folder, 'package.json')),
     });
     const notIgnored = filesGitDoesNotIgnore(project.folder, ['*.html', '*.htm', '*.HTML', '*.HTM']);
     return notIgnored === null ? pages : pages.filter((page) => notIgnored.has(page));
@@ -215,9 +227,10 @@ export function recognise(project: Project): Recognition {
     );
 
     if (has('next')) {
-        // Any app folder goes to the rule, which finds the root layout or says in a sentence why it cannot.
-        if (nextAppFolder(project.folder) !== null) return { kind: 'rule', rule: 'nextjs' };
+        // An app folder with App Router files in it goes to the rule, which finds the root layout or says in a
+        // sentence why it cannot. So does an app folder with none when there is no pages folder to explain it.
         const hasPagesFolder = isFolder(path.join(project.folder, 'pages')) || isFolder(path.join(project.folder, 'src', 'pages'));
+        if (hasAppRouterFiles(project.folder) || (nextAppFolder(project.folder) !== null && !hasPagesFolder)) return { kind: 'rule', rule: 'nextjs' };
         return hasPagesFolder
             ? named({ name: 'Next.js with a pages folder', phrase: 'a Next.js project with a pages folder', guide: 'nextjs' })
             : named({ name: 'Next.js', phrase: 'a Next.js project without an app folder', guide: 'nextjs' });

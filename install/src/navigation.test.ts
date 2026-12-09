@@ -51,6 +51,15 @@ describe('a website that changes pages without loading them again', () => {
         }
     });
 
+    it('is an Astro site with the swup integration, which loads swup without a script tag in any page', () => {
+        const folder = projectWith({
+            'package.json': JSON.stringify({ dependencies: { '@swup/astro': '^1.7.0', astro: '^5.0.0' } }),
+            'astro.config.mjs': 'import { defineConfig } from "astro/config";\nimport swup from "@swup/astro";\n\nexport default defineConfig({ integrations: [swup()] });\n',
+            'src/layouts/Layout.astro': '---\n---\n<html lang="en">\n  <body>\n    <slot />\n  </body>\n</html>\n',
+        });
+        expect(found('astro', folder, ['src/layouts/Layout.astro'])).toBe('swup');
+    });
+
     it('is not a project that has the build tool called turbo, or htmx without hx-boost', () => {
         expect(found('html', projectWith({ 'package.json': JSON.stringify({ devDependencies: { turbo: '2.0.0' } }), 'index.html': PAGE }), ['index.html'])).toBeNull();
         expect(found('html', projectWith({ 'package.json': JSON.stringify({ dependencies: { 'htmx.org': '2.0.0' } }), 'index.html': PAGE }), ['index.html'])).toBeNull();

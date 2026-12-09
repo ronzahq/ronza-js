@@ -157,11 +157,33 @@ describe('the chat component in a Next.js root layout', () => {
         }
     });
 
-    it('goes right after children written inside a provider, on the same line, with the file\'s quotes', () => {
+    it('goes after the providers that wrap the children, as the last child of body, with the file\'s quotes', () => {
         const before = fixture('next/layout-src-app.tsx');
         expect(layoutAfter(before, 'layout.tsx')).toBe(before
             .replace('import { Providers } from "./providers";\n', 'import { Providers } from "./providers";\nimport { RonzaChat } from "./ronza-chat";\n')
-            .replace('<Providers>{children}</Providers>', '<Providers>{children}<RonzaChat /></Providers>'));
+            .replace('        <Providers>{children}</Providers>\n', '        <Providers>{children}</Providers>\n        <RonzaChat />\n'));
+    });
+
+    it('does not follow the children into one branch of a condition: it is the last child of body, for every visitor', () => {
+        const before = fixture('next/layout-condition.jsx');
+        const after = layoutAfter(before, 'layout.jsx');
+        expect(after).toBe(before
+            .replace('import { SignedInShell } from "./signed-in-shell";\n', 'import { SignedInShell } from "./signed-in-shell";\nimport { RonzaChat } from "./ronza-chat";\n')
+            .replace('        {session ? <SignedInShell>{children}</SignedInShell> : children}\n', '        {session ? <SignedInShell>{children}</SignedInShell> : children}\n        <RonzaChat />\n'));
+        expect(after).not.toContain('{children}<RonzaChat />');
+    });
+
+    it('needs no {children} in the body: children handed on as a prop, attributes on the body, and a script component as the last child', () => {
+        const before = fixture('next/layout-body-attributes.tsx');
+        expect(layoutAfter(before, 'layout.tsx')).toBe(before
+            .replace('import { Shell } from \'./shell\';\n', 'import { Shell } from \'./shell\';\nimport { RonzaChat } from \'./ronza-chat\';\n')
+            .replace('                <Script src="/analytics.js" strategy="afterInteractive" />\n', '                <Script src="/analytics.js" strategy="afterInteractive" />\n                <RonzaChat />\n'));
+    });
+
+    it('goes into a body that has nothing in it yet, and after a branch on both sides of a condition', () => {
+        expect(layoutAfter('export default function RootLayout() {\n    return <html><body></body></html>;\n}\n', 'layout.js')).toContain('<html><body><RonzaChat /></body></html>');
+        const twoBranches = fixture('next/layout-two-children.tsx');
+        expect(layoutAfter(twoBranches, 'layout.tsx')).toContain('<body>{wide ? <div className="wide">{children}</div> : <div>{children}</div>}<RonzaChat /></body>');
     });
 
     it('finds props.children, keeps tabs and leaves semicolons out where the file has none', () => {
@@ -188,9 +210,14 @@ describe('the chat component in a Next.js root layout', () => {
         expect(layoutAfter(`\uFEFFimport './globals.css';\n${layout}`, 'layout.js')).toBe(`\uFEFFimport './globals.css';\nimport { RonzaChat } from './ronza-chat';\n${after}`);
     });
 
-    it('does not apply unless the children are rendered exactly once', () => {
-        expect(addChatToLayout(fixture('next/layout-two-children.tsx'), { fileName: 'layout.tsx' })).toEqual({ ok: false, reason: 'children-rendered-several-times' });
-        expect(addChatToLayout('export default function RootLayout() {\n    return <html><body /></html>;\n}\n', { fileName: 'layout.tsx' })).toEqual({ ok: false, reason: 'children-not-rendered' });
+    it('does not apply unless the file has exactly one body element with room in it', () => {
+        // The body comes from another component: there is no body element in this file to add to.
+        expect(addChatToLayout('import { Document } from \'./document\';\n\nexport default function RootLayout({ children }) {\n    return <html><Document>{children}</Document></html>;\n}\n', { fileName: 'layout.jsx' }))
+            .toEqual({ ok: false, reason: 'no-body-element' });
+        expect(addChatToLayout('export default function RootLayout({ children, dark }) {\n    return <html>{dark ? <body className="dark">{children}</body> : <body>{children}</body>}</html>;\n}\n', { fileName: 'layout.jsx' }))
+            .toEqual({ ok: false, reason: 'several-body-elements' });
+        expect(addChatToLayout('export default function RootLayout() {\n    return <html><body /></html>;\n}\n', { fileName: 'layout.tsx' })).toEqual({ ok: false, reason: 'body-closes-itself' });
+        expect(addChatToLayout('export default function RootLayout({ children }) {\n    return <html><body children={children} /></html>;\n}\n', { fileName: 'layout.jsx' })).toEqual({ ok: false, reason: 'body-closes-itself' });
         expect(addChatToLayout('export default function (', { fileName: 'layout.tsx' })).toEqual({ ok: false, reason: 'not-readable-as-code' });
     });
 });

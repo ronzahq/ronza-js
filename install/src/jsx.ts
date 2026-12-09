@@ -3,7 +3,7 @@ import { applyEdits, endOfLine, indentationOfLine, indentUnitOf, lineEndingOf, s
 
 /**
  * Changes to `.tsx` and `.jsx` files. The parser is used only to find positions (the JSX passed to `render(...)`,
- * the `{children}` of a layout, the last import); the text is then changed at those positions, so every line the
+ * the `<body>` of a layout, the last import); the text is then changed at those positions, so every line the
  * installer does not touch keeps its exact bytes, comments and formatting included.
  */
 
@@ -13,7 +13,7 @@ export type EntryResult =
 
 export type LayoutResult =
     | { readonly ok: true; readonly text: string }
-    | { readonly ok: false; readonly reason: 'not-readable-as-code' | 'children-not-rendered' | 'children-rendered-several-times' };
+    | { readonly ok: false; readonly reason: 'not-readable-as-code' | 'no-body-element' | 'several-body-elements' | 'body-closes-itself' };
 
 /** How a file is written, so that added lines look like the lines around them. */
 export interface SourceStyle {
@@ -268,41 +268,36 @@ export function rendersTheHtmlElement(source: string, fileName: string): boolean
     return found;
 }
 
-function isTheChildren(expression: AstNode | null): boolean {
-    if (!expression) return false;
-    if (expression.type === 'Identifier') return expression.name === 'children';
-    if (expression.type === 'MemberExpression' && expression.computed !== true) {
-        const property = nodeOf(expression, 'property');
-        return property?.type === 'Identifier' && property.name === 'children';
-    }
-    return false;
-}
-
 /**
- * Adds the import of the chat component and renders `<RonzaChat />` right after `{children}` in a Next.js root
- * layout. `{children}` (or `{props.children}`) must be rendered exactly once.
+ * Adds the import of the chat component and renders `<RonzaChat />` as the last child of the `<body>` element of a
+ * Next.js root layout. That is inside the body, after the page's content, however the content is written: wrapped
+ * in providers, chosen by a condition, or handed to another component. Every visitor gets it.
+ *
+ * The file must hold exactly one `<body>` element, with an opening and a closing tag. When the body comes from
+ * another component there is nothing here to add to, and the file is not edited.
  */
 export function addChatToLayout(source: string, options: { fileName: string }): LayoutResult {
     const parsed = parseSource(source, options.fileName);
     if (!parsed) return { ok: false, reason: 'not-readable-as-code' };
-    const { program } = parsed;
 
-    const renderedChildren: AstNode[] = [];
-    visit(program, null, (node, parent) => {
-        if (node.type !== 'JSXExpressionContainer' || !parent || !isJsx(parent)) return;
-        if (isTheChildren(nodeOf(node, 'expression'))) renderedChildren.push(node);
+    const bodies: AstNode[] = [];
+    visit(parsed.program, null, (node) => {
+        if (node.type === 'JSXElement' && jsxName(node) === 'body') bodies.push(node);
     });
-    if (renderedChildren.length === 0) return { ok: false, reason: 'children-not-rendered' };
-    if (renderedChildren.length > 1) return { ok: false, reason: 'children-rendered-several-times' };
+    if (bodies.length === 0) return { ok: false, reason: 'no-body-element' };
+    if (bodies.length > 1) return { ok: false, reason: 'several-body-elements' };
+    const body = bodies[0];
+    const closingTag = nodeOf(body, 'closingElement');
+    if (closingTag === null) return { ok: false, reason: 'body-closes-itself' };
 
     const style = styleOfSource(source);
-    return {
-        ok: true,
-        text: applyEdits(source, [
-            importEdit(source, parsed, 'RonzaChat', './ronza-chat', style),
-            siblingAfter(source, renderedChildren[0], '<RonzaChat />', style),
-        ]),
-    };
+    const children = childrenThatCount(body);
+    const lastChild = children[children.length - 1];
+    const component = lastChild
+        ? siblingAfter(source, lastChild, '<RonzaChat />', style)
+        // An empty body: the component is its first and last child.
+        : { start: closingTag.start, end: closingTag.start, text: '<RonzaChat />' };
+    return { ok: true, text: applyEdits(source, [importEdit(source, parsed, 'RonzaChat', './ronza-chat', style), component]) };
 }
 
 /** The new file of a Next.js app: a client component that renders the widget, for the server layout to render. */

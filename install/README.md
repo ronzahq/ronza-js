@@ -54,11 +54,11 @@ Guides for doing the same by hand: https://ronza.ai/docs/install
 |---|---|---|
 | Plain HTML | `.html` pages, and no framework, static-site generator or include tool | the install line above `</body>` in each whole page, at any depth (up to 300 pages); never in a piece of a page, a template, an AMP page, or a page that a build wrote or that git ignores |
 | React with Vite | `vite` and `react` | adds `@ronza.ai/react`; renders `<RonzaWidget />` once in the entry file, beside the root component |
-| Next.js with an app folder | `next`, and an `app` or `src/app` folder | adds `@ronza.ai/react`; a new client component `ronza-chat` beside the root layout (the layout that renders `<html>`, wherever it is), rendered after `{children}` |
+| Next.js with an app folder | `next`, and an `app` or `src/app` folder | adds `@ronza.ai/react`; a new client component `ronza-chat` beside the root layout (the layout that renders `<html>`, wherever it is), rendered as the last child of its `<body>` |
 | Astro | `astro` | the line, marked `is:inline`, above `</body>` in every `.astro` file under `src` that has a body of its own: layouts, pages, and components that hold a whole page |
 | Express with Pug | `express` and `pug` | the script as the last child of `body` in the layout the other templates extend, and in each page that has a body of its own; emails are left alone |
 
-An edit is made only at an exact, expected place: one `</body>`, one `render(...)`, one `{children}`. When
+An edit is made only at an exact, expected place: one `</body>`, one `render(...)`, one `<body>` element. When
 several places fit (two layouts, say), it lists them and asks.
 
 No page is passed over in silence. A page the installer cannot edit safely (two closing body tags, say) is named

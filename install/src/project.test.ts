@@ -63,6 +63,19 @@ describe('what a project is built with', () => {
         expect(recognised(neither)).toEqual({ kind: 'named', name: 'Next.js', phrase: 'a Next.js project without an app folder', guide: 'nextjs' });
     });
 
+    it('does not take a folder called app for an App Router: with no layout or page in it and a pages folder beside it, it is a pages project', () => {
+        const folder = projectWith({
+            'package.json': manifest({ next: '14.2.0', react: '18.3.0' }),
+            'src/app/provider.jsx': 'export function AppProvider({ children }) {\n  return <>{children}</>;\n}\n',
+            'src/pages/_app.jsx': 'export default function App({ Component, pageProps }) {\n  return <Component {...pageProps} />;\n}\n',
+            'src/pages/index.jsx': 'export default function Home() {\n  return <h1>Home</h1>;\n}\n',
+        });
+        expect(recognised(folder)).toEqual({ kind: 'named', name: 'Next.js with a pages folder', phrase: 'a Next.js project with a pages folder', guide: 'nextjs' });
+        // With a page of the App Router in it, it is one, pages folder or not.
+        const both = projectWith({ 'package.json': manifest({ next: '14.2.0' }), 'app/dashboard/page.tsx': 'export default function P() { return null; }\n', 'pages/index.jsx': '' });
+        expect(recognised(both)).toEqual({ kind: 'rule', rule: 'nextjs' });
+    });
+
     it('takes any Next.js project with an app folder for the Next.js rule, wherever its root layout is', () => {
         const locale = projectWith({ 'package.json': manifest({ next: '16.0.0' }), 'app/[locale]/layout.jsx': 'export default function L({ children }) { return <html><body>{children}</body></html>; }\n' });
         expect(recognised(locale)).toEqual({ kind: 'rule', rule: 'nextjs' });

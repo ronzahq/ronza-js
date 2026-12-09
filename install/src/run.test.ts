@@ -1473,3 +1473,27 @@ describe('a website that changes pages without loading them again', () => {
         }
     });
 });
+
+describe('the Next.js component, for every visitor', () => {
+    it('is the last child of body when the children are rendered inside a condition', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ dependencies: { next: '16.0.7', react: '19.2.0', 'react-dom': '19.2.0' } }));
+        write(folder, 'app/layout.jsx', fixture('next/layout-condition.jsx'));
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        const layout = readFileSync(path.join(folder, 'app/layout.jsx'), 'utf8');
+        expect(layout).toContain('        {session ? <SignedInShell>{children}</SignedInShell> : children}\n        <RonzaChat />\n      </body>');
+        expect(layout.match(/<RonzaChat \/>/g)).toHaveLength(1);
+    });
+
+    it('is refused, with the layout named, when the body is not written in the root layout', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ dependencies: { next: '16.0.7' } }));
+        write(folder, 'app/layout.jsx', 'import { Document } from "./document";\n\nexport default function RootLayout({ children }) {\n  return <html lang="en"><Document>{children}</Document></html>;\n}\n');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.output).toContain('app/layout.jsx renders no body element of its own: the body comes from another component.');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+    });
+});

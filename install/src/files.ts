@@ -58,6 +58,8 @@ export interface ListOptions {
     readonly atMost: number;
     /** More folder names to stay out of, for this listing. */
     readonly alsoSkip?: ReadonlySet<string>;
+    /** Says of a folder below the start (by its full path) that the listing stays out of it. */
+    readonly stayOutOf?: (folder: string) => boolean;
 }
 
 /** JSON as an editor saved it: a byte-order mark at the start is not part of it. Throws when the rest is not JSON. */
@@ -80,7 +82,7 @@ export function listFiles(folder: string, start: string, options: ListOptions): 
             if (entry.name.startsWith('.')) continue;
             const full = path.join(current, entry.name);
             if (entry.isDirectory()) {
-                if (depthLeft > 0 && !SKIPPED_FOLDERS.has(entry.name) && !options.alsoSkip?.has(entry.name)) walk(full, depthLeft - 1);
+                if (depthLeft > 0 && !SKIPPED_FOLDERS.has(entry.name) && !options.alsoSkip?.has(entry.name) && !options.stayOutOf?.(full)) walk(full, depthLeft - 1);
             } else if (entry.isFile() && options.keep(entry.name)) {
                 found.push(projectPath(folder, full));
             }
