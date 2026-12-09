@@ -24,3 +24,13 @@ export function readGitState(folder: string): GitState {
     const entries = status.split('\n').filter((line) => line.trim() !== '');
     return entries.length === 0 ? { kind: 'clean', root } : { kind: 'changes', root, entries };
 }
+
+/**
+ * The files under `folder` that git does not ignore (tracked, or new and not ignored) and that match one of the
+ * patterns, as paths from `folder` with forward slashes. Null outside a repository. A file git ignores is made by a
+ * build or belongs to a tool, so the installer does not edit it.
+ */
+export function filesGitDoesNotIgnore(folder: string, patterns: readonly string[]): ReadonlySet<string> | null {
+    const listed = git(folder, ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', ...patterns]);
+    return listed === null ? null : new Set(listed.split('\0').filter((file) => file !== ''));
+}

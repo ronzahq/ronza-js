@@ -11,7 +11,7 @@
         "cli"
     ],
     "license": "MIT",
-    "//": "No run-time dependency: the program is bundled into dist/cli.js, with @babel/parser (one exact version) inside it. Publish from a packed file (pnpm pack, then npm publish of that file). scripts/check-before-publish.cjs runs before a pack and before a publish and refuses a missing or stale dist/cli.js and any run-time dependency.",
+    "//": "No run-time dependency: the program is bundled into dist/cli.js, with @babel/parser (one exact version) inside it, and dist/ronza-install.cjs starts it. Publish from a packed file (pnpm pack, then npm publish of that file). A pack always builds first (prepack), so the packed dist is never an old one; scripts/check-before-publish.cjs then refuses a package with a run-time dependency or a build that does not start.",
     "repository": {
         "type": "git",
         "url": "git+https://github.com/ronzahq/ronza-js.git",
@@ -20,7 +20,7 @@
     "homepage": "https://ronza.ai/docs/install",
     "type": "module",
     "bin": {
-        "ronza-install": "./dist/cli.js"
+        "ronza-install": "./dist/ronza-install.cjs"
     },
     "files": [
         "dist",
@@ -37,7 +37,7 @@
         "build": "vite build",
         "test": "vitest run",
         "typecheck": "tsc --noEmit -p tsconfig.json",
-        "prepack": "node scripts/check-before-publish.cjs",
+        "prepack": "vite build && node scripts/check-before-publish.cjs",
         "prepublishOnly": "node scripts/check-before-publish.cjs"
     },
     "devDependencies": {

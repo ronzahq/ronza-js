@@ -1,10 +1,11 @@
 'use strict';
 
 /**
- * Runs before a pack and before a publish (prepack, prepublishOnly). The published package is one built file,
- * dist/cli.js, and dist/ is not in the repository, so a pack from a fresh clone, or after a version change without
- * a build, would publish nothing that runs, or an old program under a new version. This refuses both, and it
- * refuses a run-time dependency: `npx` should download this package and nothing else.
+ * Runs before a pack, right after the build (prepack), and before a publish (prepublishOnly). The published package
+ * is two built files, dist/ronza-install.cjs (the command) and dist/cli.js (the program), and dist/ is not in the
+ * repository. A pack builds them first, so they are never left over from an older state of the source; this then
+ * checks that what was built is there and starts, and that the package has no run-time dependency: `npx` should
+ * download this package and nothing else.
  */
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -12,7 +13,8 @@ const path = require('node:path');
 
 const packageRoot = path.join(__dirname, '..');
 const manifest = require(path.join(packageRoot, 'package.json'));
-const builtFile = path.join(packageRoot, 'dist', 'cli.js');
+const launcher = path.join(packageRoot, 'dist', 'ronza-install.cjs');
+const program = path.join(packageRoot, 'dist', 'cli.js');
 
 function refuse(reason) {
     console.error(`[ronza] refused: ${reason} Run \`pnpm run build\` in ${packageRoot} and try again.`);
@@ -22,10 +24,11 @@ function refuse(reason) {
 for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies']) {
     if (Object.keys(manifest[field] || {}).length > 0) refuse(`package.json has ${field}; the installer is one bundled file with no run-time dependency.`);
 }
-if (!fs.existsSync(builtFile)) refuse('dist/cli.js is not built.');
-if (!fs.readFileSync(builtFile, 'utf8').startsWith('#!/usr/bin/env node\n')) refuse('dist/cli.js does not start as a command.');
+if (!fs.existsSync(launcher) || !fs.existsSync(program)) refuse('dist/ronza-install.cjs and dist/cli.js are not built.');
+if (manifest.bin['ronza-install'] !== './dist/ronza-install.cjs') refuse('package.json does not name dist/ronza-install.cjs as the command.');
+if (!fs.readFileSync(launcher, 'utf8').startsWith('#!/usr/bin/env node\n')) refuse('dist/ronza-install.cjs does not start as a command.');
 
-const version = spawnSync(process.execPath, [builtFile, '--version'], { encoding: 'utf8' });
+const version = spawnSync(process.execPath, [launcher, '--version'], { encoding: 'utf8' });
 if (version.status !== 0 || version.stdout.trim() !== manifest.version) {
-    refuse(`dist/cli.js says it is version "${(version.stdout || '').trim()}", and package.json says ${manifest.version}.`);
+    refuse(`the built command says it is version "${(version.stdout || '').trim()}", and package.json says ${manifest.version}.`);
 }

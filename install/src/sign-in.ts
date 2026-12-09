@@ -1,4 +1,4 @@
-import { jsonOf, type HttpClient } from './http.ts';
+import { isPassing, jsonOf, type HttpClient } from './http.ts';
 
 /**
  * Sign-in from a terminal: the OAuth 2.0 device flow (RFC 8628). The installer asks for a code, the person approves
@@ -52,7 +52,18 @@ function reasonOf(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-export async function requestDeviceAuthorization(http: HttpClient, apiUrl: string): Promise<DeviceAuthorizationResult> {
+/** Where the approval page of the real service is. */
+export const APPROVAL_ORIGIN = 'https://app.ronza.ai';
+
+/** How long to wait after an answer that names no wait, and the longest wait an answer may ask for. */
+const DEFAULT_RETRY_SECONDS = 5;
+const LONGEST_RETRY_SECONDS = 60;
+
+/**
+ * `pinned`: the run talks to the real API, so the approval page must be on app.ronza.ai. An answer that names any
+ * other address is refused: the installer would print it, and open it, as Ronza's own.
+ */
+export async function requestDeviceAuthorization(http: HttpClient, apiUrl: string, options: { pinned: boolean }): Promise<DeviceAuthorizationResult> {
     let answer;
     try {
         answer = await http({ method: 'POST', url: `${apiUrl}/v1/oauth/device_authorization`, form: { client_id: CLIENT_ID, scope: SCOPE } });
@@ -70,6 +81,9 @@ export async function requestDeviceAuthorization(http: HttpClient, apiUrl: strin
     if (!verificationAddress || !verificationAddressWithCode || !userCode || !deviceCode) {
         return { ok: false, problem: 'Ronza answered the sign-in in a way this version of the installer does not understand.' };
     }
+    if (options.pinned && (new URL(verificationAddress).origin !== APPROVAL_ORIGIN || new URL(verificationAddressWithCode).origin !== APPROVAL_ORIGIN)) {
+        return { ok: false, problem: `Ronza answered the sign-in with an approval page that is not on ${APPROVAL_ORIGIN}. Nothing was opened.` };
+    }
     const expiresInSeconds = typeof body.expires_in === 'number' && body.expires_in > 0 ? body.expires_in : 900;
     // RFC 8628: 5 seconds when the server names no interval. Never faster than once a second, whatever it names.
     const intervalSeconds = typeof body.interval === 'number' && body.interval >= 1 ? body.interval : 5;
@@ -78,15 +92,19 @@ export async function requestDeviceAuthorization(http: HttpClient, apiUrl: strin
 
 /**
  * Asks for the token every `interval` seconds until the person approves or denies, or the code expires.
- * `authorization_pending` waits on; `slow_down` adds 5 seconds to the interval; any other answer ends the wait.
+ * `authorization_pending` waits on; `slow_down` adds 5 seconds to the interval. A server that cannot be reached, is
+ * asked too often (429) or fails (5xx) is asked again, after as long as its Retry-After says (5 seconds when it says
+ * nothing), until the code expires: a passing fault must not end a sign-in the person has already approved. Only a
+ * denial, an expired code, or another refusal of the request ends the wait.
  */
 export async function waitForToken(http: HttpClient, apiUrl: string, authorization: DeviceAuthorization, clock: Clock): Promise<TokenResult> {
     const deadline = clock.now() + authorization.expiresInSeconds * 1000;
     let intervalSeconds = authorization.intervalSeconds;
-    let unreachableInARow = 0;
+    let waitSeconds = intervalSeconds;
     for (;;) {
-        await clock.sleep(intervalSeconds * 1000);
+        await clock.sleep(waitSeconds * 1000);
         if (clock.now() >= deadline) return { kind: 'expired' };
+        waitSeconds = intervalSeconds;
 
         let answer;
         try {
@@ -95,13 +113,14 @@ export async function waitForToken(http: HttpClient, apiUrl: string, authorizati
                 url: `${apiUrl}/v1/oauth/token`,
                 form: { grant_type: DEVICE_CODE_GRANT, device_code: authorization.deviceCode, client_id: CLIENT_ID },
             });
-        } catch (error) {
-            // A network that drops for a moment should not end a sign-in the person is in the middle of.
-            unreachableInARow += 1;
-            if (unreachableInARow >= 3) return { kind: 'failed', problem: `Could not reach Ronza at ${apiUrl} (${reasonOf(error)}).` };
+        } catch {
+            waitSeconds = Math.max(intervalSeconds, DEFAULT_RETRY_SECONDS);
             continue;
         }
-        unreachableInARow = 0;
+        if (isPassing(answer.status)) {
+            waitSeconds = Math.max(intervalSeconds, Math.min(answer.retryAfterSeconds ?? DEFAULT_RETRY_SECONDS, LONGEST_RETRY_SECONDS));
+            continue;
+        }
 
         const body = jsonOf(answer);
         if (answer.status === 200 && body !== null && typeof body.access_token === 'string' && body.access_token !== '') {
@@ -111,6 +130,7 @@ export async function waitForToken(http: HttpClient, apiUrl: string, authorizati
         if (error === 'authorization_pending') continue;
         if (error === 'slow_down') {
             intervalSeconds += 5;
+            waitSeconds = intervalSeconds;
             continue;
         }
         if (error === 'access_denied') return { kind: 'denied' };

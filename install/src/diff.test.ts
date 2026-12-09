@@ -39,6 +39,12 @@ describe('the diff shown before a change', () => {
         expect(unifiedDiff('a.html', 'one\r\ntwo\r\n', 'one\r\nnew\r\ntwo\r\n')).toBe('--- a/a.html\n+++ b/a.html\n@@ -1,2 +1,3 @@\n one\n+new\n two\n');
     });
 
+    it('shows the project\'s text and the file\'s name without control characters, which could repaint the terminal', () => {
+        const escape = '\u001b';
+        const diff = unifiedDiff(`pages/${escape}[2Jindex.html`, `one${escape}[31m\n\ttwo\u0007\n`, `one${escape}[31m\nnew${escape}]0;title\u0007\n\ttwo\u0007\n`);
+        expect(diff).toBe('--- a/pages/[2Jindex.html\n+++ b/pages/[2Jindex.html\n@@ -1,2 +1,3 @@\n one[31m\n+new]0;title\n \ttwo\n');
+    });
+
     it('is empty when nothing changed', () => {
         expect(unifiedDiff('a.txt', 'same\n', 'same\n')).toBe('');
     });

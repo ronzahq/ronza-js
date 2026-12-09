@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { isFile, isFolder, listFiles, readText } from './files.ts';
+import { isFile, isFolder, listFiles, parseJson, readText } from './files.ts';
+import { filesGitDoesNotIgnore } from './git.ts';
 
 /**
  * Looking at the project: what it is built with, whether the agent is already in it, and which package manager it
@@ -46,7 +47,7 @@ export function readProject(folder: string): ProjectReading {
     if (!isFile(manifestFile)) return { ok: true, project: { folder, hasManifest: false, dependencyNames: new Set() } };
     let manifest: unknown;
     try {
-        manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+        manifest = parseJson(readFileSync(manifestFile, 'utf8'));
     } catch {
         return { ok: false, problem: 'package.json in this folder is not valid JSON.' };
     }
@@ -69,9 +70,53 @@ export function nextRootLayouts(folder: string): string[] {
     return [];
 }
 
-/** The HTML pages of a plain website: in the folder and one level down. At most 51 are listed, so that "more than 50" can be told. */
-export function htmlPages(folder: string): string[] {
-    return listFiles(folder, '.', { depth: 1, keep: (name) => /\.html?$/i.test(name), atMost: 51 });
+/** Tools that build a website into a folder. With one of them in package.json, `public` is input or output of a build, not a folder of pages. */
+const BUILD_TOOLS = ['vite', 'webpack', 'webpack-cli', 'rollup', 'esbuild', 'snowpack', 'gulp', 'grunt', '@rspack/core', 'parcel', 'parcel-bundler'];
+
+/** Static-site generators known by a package. Their pages are made from templates, so a page is never edited. */
+const GENERATOR_PACKAGES: ReadonlyArray<{ readonly packages: readonly string[]; readonly name: string }> = [
+    { packages: ['@11ty/eleventy', 'eleventy'], name: 'Eleventy' },
+    { packages: ['hexo'], name: 'Hexo' },
+    { packages: ['vitepress'], name: 'VitePress' },
+    { packages: ['vuepress', '@vuepress/core'], name: 'VuePress' },
+    { packages: ['@docusaurus/core'], name: 'Docusaurus' },
+    { packages: ['gatsby'], name: 'Gatsby' },
+    { packages: ['hugo-bin', 'hugo-extended'], name: 'Hugo' },
+    { packages: ['parcel', 'parcel-bundler'], name: 'Parcel' },
+];
+
+/**
+ * The static-site generator this project is built with, or null. Known by a package (above), or by its files:
+ * Jekyll is `_config.yml` beside a `Gemfile`; Hugo is `hugo.toml`, `hugo.yaml`, `hugo.yml` or `hugo.json`, or a
+ * `config.toml` beside a `themes` or a `layouts` folder.
+ */
+export function staticSiteGenerator(project: Project): string | null {
+    const byPackage = GENERATOR_PACKAGES.find((generator) => generator.packages.some((name) => project.dependencyNames.has(name)));
+    if (byPackage) return byPackage.name;
+    const has = (name: string) => existsSync(path.join(project.folder, name));
+    if ((has('_config.yml') || has('_config.yaml')) && has('Gemfile')) return 'Jekyll';
+    if (['hugo.toml', 'hugo.yaml', 'hugo.yml', 'hugo.json'].some(has)) return 'Hugo';
+    if (has('config.toml') && (isFolder(path.join(project.folder, 'themes')) || isFolder(path.join(project.folder, 'layouts')))) return 'Hugo';
+    return null;
+}
+
+const HTML_PAGE = /\.html?$/i;
+
+/**
+ * The HTML pages of a plain website: in the folder and one level down. At most 51 are listed, so that "more than
+ * 50" can be told. Left out, because a build writes them: the usual output folders, `public` when package.json
+ * names a build tool or a generator, and, inside a git repository, every page that git ignores.
+ */
+export function htmlPages(project: Project): string[] {
+    const hasBuildTool = BUILD_TOOLS.some((name) => project.dependencyNames.has(name)) || staticSiteGenerator(project) !== null;
+    const pages = listFiles(project.folder, '.', {
+        depth: 1,
+        keep: (name) => HTML_PAGE.test(name),
+        atMost: 51,
+        alsoSkip: hasBuildTool ? new Set(['public']) : undefined,
+    });
+    const notIgnored = filesGitDoesNotIgnore(project.folder, ['*.html', '*.htm', '*.HTML', '*.HTM']);
+    return notIgnored === null ? pages : pages.filter((page) => notIgnored.has(page));
 }
 
 /** Frameworks this version names and sends to a guide. The first match wins, so the more specific ones come first. */
@@ -80,6 +125,10 @@ const NAMED_FRAMEWORKS: ReadonlyArray<{ readonly packages: readonly string[]; re
     { packages: ['@sveltejs/kit'], name: 'SvelteKit', guide: 'coding-assistant' },
     { packages: ['@remix-run/react', '@remix-run/dev', '@remix-run/node'], name: 'Remix', guide: 'coding-assistant' },
     { packages: ['gatsby'], name: 'Gatsby', guide: 'coding-assistant' },
+    // Before Vue and React: these are built with one of them.
+    { packages: ['@docusaurus/core'], name: 'Docusaurus', guide: 'coding-assistant' },
+    { packages: ['vitepress'], name: 'VitePress', guide: 'coding-assistant' },
+    { packages: ['vuepress', '@vuepress/core'], name: 'VuePress', guide: 'coding-assistant' },
     { packages: ['@angular/core'], name: 'Angular', guide: 'angular' },
     { packages: ['vue'], name: 'Vue', guide: 'vue' },
 ];
@@ -111,7 +160,10 @@ export function recognise(project: Project): Recognition {
     const other = firstOf(OTHER_FRAMEWORKS);
     if (other) return { kind: 'named', name: other.name, guide: other.guide };
     if (has('express') && has('pug')) return { kind: 'rule', rule: 'express-pug' };
-    if (htmlPages(project.folder).length > 0) return { kind: 'rule', rule: 'html' };
+    // A static-site generator makes its pages from templates: the pages in the folder are not where the line goes.
+    const generator = staticSiteGenerator(project);
+    if (generator !== null) return { kind: 'named', name: generator, guide: 'coding-assistant' };
+    if (htmlPages(project).length > 0) return { kind: 'rule', rule: 'html' };
     return { kind: 'unknown' };
 }
 
@@ -150,23 +202,77 @@ const LOCKFILES: ReadonlyArray<readonly [string, PackageManager]> = [
 /** Every lockfile name a package manager may write in the project's folder. */
 export const LOCKFILE_NAMES: readonly string[] = [...LOCKFILES.map(([name]) => name), 'package-lock.json', 'npm-shrinkwrap.json'];
 
+/** The folders from `folder` up to `top` (or `folder` alone when there is no `top` above it), nearest first. */
+export function foldersUpTo(folder: string, top: string | null): string[] {
+    const start = path.resolve(folder);
+    const end = top === null ? start : path.resolve(top);
+    const folders = [start];
+    if (start === end || !start.startsWith(end + path.sep)) return folders;
+    let current = start;
+    while (current !== end) {
+        current = path.dirname(current);
+        folders.push(current);
+    }
+    return folders;
+}
+
+export interface FoundPackageManager {
+    readonly manager: PackageManager;
+    /** The folder that holds the lockfile, or null when there is none (npm is then assumed). */
+    readonly lockfileFolder: string | null;
+}
+
 /**
  * The package manager, from the lockfile: bun, yarn, pnpm, otherwise npm. Looks in the project's folder and, when
  * the project is inside a git repository (`repositoryRoot`), in the folders above it up to the repository's top:
  * a project in a monorepo has its lockfile there.
  */
-export function detectPackageManager(folder: string, repositoryRoot: string | null = null): PackageManager {
-    let current = path.resolve(folder);
-    const top = repositoryRoot === null ? current : path.resolve(repositoryRoot);
-    for (;;) {
-        for (const [lockfile, manager] of LOCKFILES) if (existsSync(path.join(current, lockfile))) return manager;
-        if (existsSync(path.join(current, 'package-lock.json'))) return 'npm';
-        const parent = path.dirname(current);
-        if (current === top || parent === current || !current.startsWith(top)) return 'npm';
-        current = parent;
+export function findPackageManager(folder: string, repositoryRoot: string | null = null): FoundPackageManager {
+    for (const current of foldersUpTo(folder, repositoryRoot)) {
+        for (const [lockfile, manager] of LOCKFILES) if (existsSync(path.join(current, lockfile))) return { manager, lockfileFolder: current };
+        if (existsSync(path.join(current, 'package-lock.json'))) return { manager: 'npm', lockfileFolder: current };
     }
+    return { manager: 'npm', lockfileFolder: null };
 }
 
-export function addPackageCommand(manager: PackageManager, packageName: string): { command: string; args: string[] } {
-    return { command: manager, args: [manager === 'npm' ? 'install' : 'add', packageName] };
+export function detectPackageManager(folder: string, repositoryRoot: string | null = null): PackageManager {
+    return findPackageManager(folder, repositoryRoot).manager;
+}
+
+/**
+ * Which yarn the project uses: 1 (classic), or 2 and later. The two take different switches. Read from the project,
+ * nearest folder first: the `packageManager` field of package.json (`yarn@4.5.1`), a `.yarnrc.yml` (only yarn 2 and
+ * later read one), the lockfile's own format; and only when none of those says, from `yarn --version` (`askYarn`).
+ * Yarn 1 when nothing answers.
+ */
+export function yarnMajorVersion(folder: string, repositoryRoot: string | null, askYarn: () => string | null): number {
+    const folders = foldersUpTo(folder, repositoryRoot);
+    for (const current of folders) {
+        try {
+            const manifest = parseJson(readFileSync(path.join(current, 'package.json'), 'utf8')) as { packageManager?: unknown } | null;
+            const named = typeof manifest?.packageManager === 'string' ? /^yarn@(\d+)\./.exec(manifest.packageManager) : null;
+            if (named) return Number(named[1]);
+        } catch {
+            // No package.json here, or not JSON: the next source.
+        }
+    }
+    if (folders.some((current) => existsSync(path.join(current, '.yarnrc.yml')))) return 2;
+    for (const current of folders) {
+        const lockfile = readText(path.join(current, 'yarn.lock'));
+        if (lockfile === null) continue;
+        if (/^__metadata:/m.test(lockfile)) return 2;
+        if (lockfile.includes('# yarn lockfile v1')) return 1;
+    }
+    const answered = /^(\d+)\./.exec((askYarn() ?? '').trim());
+    return answered ? Number(answered[1]) : 1;
+}
+
+/**
+ * The command that adds a package, with the switch that keeps every install script from running: the project's own
+ * and its packages'. The installer adds one package; it never starts or builds anything of the project.
+ * npm, pnpm, bun and yarn 1 take `--ignore-scripts`; yarn 2 and later take `--mode=skip-build`.
+ */
+export function addPackageCommand(manager: PackageManager, packageName: string, yarnMajor: number = 1): { command: string; args: string[] } {
+    const withoutScripts = manager === 'yarn' && yarnMajor >= 2 ? '--mode=skip-build' : '--ignore-scripts';
+    return { command: manager, args: [manager === 'npm' ? 'install' : 'add', withoutScripts, packageName] };
 }

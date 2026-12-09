@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { addPackageCommand, detectPackageManager, findExistingInstall, readProject, recognise } from './project.ts';
+import { addPackageCommand, detectPackageManager, findExistingInstall, findPackageManager, readProject, recognise, yarnMajorVersion } from './project.ts';
 import { copyOfTestProject, emptyTemporaryFolder, removeTemporaryFolders, TEST_LINE } from './test-support.ts';
 
 afterAll(removeTemporaryFolders);
@@ -70,6 +70,32 @@ describe('what a project is built with', () => {
         expect(recognised(projectWith({ 'package.json': manifest({ express: '5.0.0' }), 'server.js': '' }))).toEqual({ kind: 'unknown' });
     });
 
+    it('reads a package.json that starts with a byte-order mark', () => {
+        const folder = projectWith({ 'package.json': `\uFEFF${manifest({ vite: '6.0.0', react: '18.0.0' })}`, 'index.html': '<body></body>' });
+        expect(recognised(folder)).toEqual({ kind: 'rule', rule: 'react-vite' });
+    });
+
+    it('does not take a static-site generator\'s project for plain HTML pages', () => {
+        const page = { 'index.html': '<body>\n</body>\n' };
+        const byDependency: Array<[string, string]> = [
+            ['@11ty/eleventy', 'Eleventy'], ['eleventy', 'Eleventy'], ['hexo', 'Hexo'], ['vitepress', 'VitePress'], ['vuepress', 'VuePress'],
+            ['@docusaurus/core', 'Docusaurus'], ['gatsby', 'Gatsby'], ['parcel', 'Parcel'],
+        ];
+        for (const [dependency, name] of byDependency) {
+            expect(recognised(projectWith({ 'package.json': manifest({}, { [dependency]: '1.0.0' }), ...page })), dependency).toEqual({ kind: 'named', name, guide: 'coding-assistant' });
+        }
+        expect(recognised(projectWith({ '_config.yml': 'title: Acme\n', Gemfile: 'gem "jekyll"\n', ...page }))).toEqual({ kind: 'named', name: 'Jekyll', guide: 'coding-assistant' });
+        expect(recognised(projectWith({ 'hugo.toml': 'title = "Acme"\n', ...page }))).toEqual({ kind: 'named', name: 'Hugo', guide: 'coding-assistant' });
+        expect(recognised(projectWith({ 'hugo.yaml': 'title: Acme\n', ...page }))).toEqual({ kind: 'named', name: 'Hugo', guide: 'coding-assistant' });
+        expect(recognised(projectWith({ 'config.toml': 'title = "Acme"\n', 'layouts/index.html': '<body>\n</body>\n' }))).toEqual({ kind: 'named', name: 'Hugo', guide: 'coding-assistant' });
+        expect(recognised(projectWith({ 'config.toml': 'title = "Acme"\n', 'themes/plain/theme.toml': '', ...page }))).toEqual({ kind: 'named', name: 'Hugo', guide: 'coding-assistant' });
+        // A config.toml or a _config.yml alone is anybody's file.
+        expect(recognised(projectWith({ 'config.toml': 'title = "Acme"\n', ...page }))).toEqual({ kind: 'rule', rule: 'html' });
+        expect(recognised(projectWith({ '_config.yml': 'title: Acme\n', ...page }))).toEqual({ kind: 'rule', rule: 'html' });
+        // A React app bundled with Parcel is still sent to the React guide.
+        expect(recognised(projectWith({ 'package.json': manifest({ react: '18.0.0' }, { parcel: '2.0.0' }), ...page }))).toEqual({ kind: 'named', name: 'React', guide: 'react' });
+    });
+
     it('says so when package.json cannot be read', () => {
         expect(readProject(projectWith({ 'package.json': '{ not json' }))).toEqual({ ok: false, problem: 'package.json in this folder is not valid JSON.' });
         expect(readProject(path.join(emptyTemporaryFolder(), 'missing'))).toMatchObject({ ok: false });
@@ -119,10 +145,43 @@ describe('the project\'s package manager', () => {
         expect(detectPackageManager(path.join(repository, 'apps', 'site'), null)).toBe('npm');
     });
 
-    it('has its own command to add a package', () => {
-        expect(addPackageCommand('npm', '@ronza.ai/react')).toEqual({ command: 'npm', args: ['install', '@ronza.ai/react'] });
-        expect(addPackageCommand('pnpm', '@ronza.ai/react')).toEqual({ command: 'pnpm', args: ['add', '@ronza.ai/react'] });
-        expect(addPackageCommand('yarn', '@ronza.ai/react')).toEqual({ command: 'yarn', args: ['add', '@ronza.ai/react'] });
-        expect(addPackageCommand('bun', '@ronza.ai/react')).toEqual({ command: 'bun', args: ['add', '@ronza.ai/react'] });
+    it('has its own command to add a package, which never runs the install scripts of the project or of its packages', () => {
+        expect(addPackageCommand('npm', '@ronza.ai/react')).toEqual({ command: 'npm', args: ['install', '--ignore-scripts', '@ronza.ai/react'] });
+        expect(addPackageCommand('pnpm', '@ronza.ai/react')).toEqual({ command: 'pnpm', args: ['add', '--ignore-scripts', '@ronza.ai/react'] });
+        expect(addPackageCommand('bun', '@ronza.ai/react')).toEqual({ command: 'bun', args: ['add', '--ignore-scripts', '@ronza.ai/react'] });
+        expect(addPackageCommand('yarn', '@ronza.ai/react', 1)).toEqual({ command: 'yarn', args: ['add', '--ignore-scripts', '@ronza.ai/react'] });
+        expect(addPackageCommand('yarn', '@ronza.ai/react', 2)).toEqual({ command: 'yarn', args: ['add', '--mode=skip-build', '@ronza.ai/react'] });
+        expect(addPackageCommand('yarn', '@ronza.ai/react', 4)).toEqual({ command: 'yarn', args: ['add', '--mode=skip-build', '@ronza.ai/react'] });
+    });
+
+    it('says in which folder the lockfile was found', () => {
+        const repository = projectWith({ 'pnpm-lock.yaml': '', 'apps/site/package.json': '{}' });
+        expect(findPackageManager(path.join(repository, 'apps', 'site'), repository)).toEqual({ manager: 'pnpm', lockfileFolder: repository });
+        expect(findPackageManager(path.join(repository, 'apps', 'site'), null)).toEqual({ manager: 'npm', lockfileFolder: null });
+    });
+});
+
+describe('the version of yarn a project uses', () => {
+    const neverAsked = () => {
+        throw new Error('yarn was asked for its version although the project says it');
+    };
+
+    it('is read from the packageManager field, in the project or above it', () => {
+        expect(yarnMajorVersion(projectWith({ 'package.json': '{"packageManager":"yarn@4.5.1"}' }), null, neverAsked)).toBe(4);
+        expect(yarnMajorVersion(projectWith({ 'package.json': '\uFEFF{"packageManager":"yarn@1.22.22+sha512.abc"}' }), null, neverAsked)).toBe(1);
+        const repository = projectWith({ 'package.json': '{"packageManager":"yarn@3.6.4"}', 'apps/site/package.json': '{}' });
+        expect(yarnMajorVersion(path.join(repository, 'apps', 'site'), repository, neverAsked)).toBe(3);
+    });
+
+    it('is 2 or later when the project has a .yarnrc.yml, or a lockfile in the newer format', () => {
+        expect(yarnMajorVersion(projectWith({ 'package.json': '{}', '.yarnrc.yml': 'nodeLinker: node-modules\n' }), null, neverAsked)).toBe(2);
+        expect(yarnMajorVersion(projectWith({ 'package.json': '{}', 'yarn.lock': '# This file is generated by running "yarn install"\n\n__metadata:\n  version: 8\n' }), null, neverAsked)).toBe(2);
+        expect(yarnMajorVersion(projectWith({ 'package.json': '{}', 'yarn.lock': '# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n\n' }), null, neverAsked)).toBe(1);
+    });
+
+    it('is asked of yarn itself when the project does not say, and is 1 when yarn does not answer', () => {
+        expect(yarnMajorVersion(projectWith({ 'package.json': '{}', 'yarn.lock': '' }), null, () => '4.9.2')).toBe(4);
+        expect(yarnMajorVersion(projectWith({ 'package.json': '{}', 'yarn.lock': '' }), null, () => '1.22.22')).toBe(1);
+        expect(yarnMajorVersion(projectWith({ 'package.json': '{}', 'yarn.lock': '' }), null, () => null)).toBe(1);
     });
 });

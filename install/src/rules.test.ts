@@ -1,4 +1,5 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer } from './install-values.ts';
@@ -110,6 +111,42 @@ describe('plain HTML', () => {
                 { path: 'two.html', why: 'it has more than one closing body tag' },
             ],
         });
+    });
+
+    it('inside a git repository, leaves the pages that git ignores alone: they are made by a build', () => {
+        const folder = realpathSync(emptyTemporaryFolder());
+        write(folder, 'index.html', '<body>\n</body>\n');
+        write(folder, 'pages/about.html', '<body>\n</body>\n');
+        write(folder, 'generated/index.html', '<body>\n</body>\n');
+        write(folder, 'preview.html', '<body>\n</body>\n');
+        write(folder, '.gitignore', 'generated/\npreview.html\n');
+        execFileSync('git', ['init', '--quiet'], { cwd: folder, stdio: 'ignore' });
+        // Not committed and not even added: a page git does not ignore counts, tracked or new.
+        expect(changesOf(planRule('html', folder, values())).map((change) => change.path)).toEqual(['index.html', 'pages/about.html']);
+    });
+
+    it('leaves the usual output folders alone, and public too when the project has a build tool', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'index.html', '<body>\n</body>\n');
+        for (const output of ['_site', 'storybook-static', '.output', '.vercel', '.netlify']) write(folder, `${output}/index.html`, '<body>\n</body>\n');
+        write(folder, 'public/landing.html', '<body>\n</body>\n');
+        expect(changesOf(planRule('html', folder, values())).map((change) => change.path)).toEqual(['index.html', 'public/landing.html']);
+        write(folder, 'package.json', JSON.stringify({ devDependencies: { webpack: '5.0.0' } }));
+        expect(changesOf(planRule('html', folder, values())).map((change) => change.path)).toEqual(['index.html']);
+    });
+
+    it('does not apply to the project of a static-site generator, even when asked for by name', () => {
+        const eleventy = emptyTemporaryFolder();
+        write(eleventy, 'package.json', JSON.stringify({ devDependencies: { '@11ty/eleventy': '3.0.0' } }));
+        write(eleventy, 'index.html', '<body>\n</body>\n');
+        expect(planRule('html', eleventy, values())).toMatchObject({ kind: 'does-not-apply' });
+        const jekyll = emptyTemporaryFolder();
+        write(jekyll, '_config.yml', 'title: Acme\n');
+        write(jekyll, 'Gemfile', 'gem "jekyll"\n');
+        write(jekyll, 'index.html', '<body>\n</body>\n');
+        const plan = planRule('html', jekyll, values());
+        expect(plan).toMatchObject({ kind: 'does-not-apply' });
+        expect(plan.kind === 'does-not-apply' ? plan.why : '').toContain('Jekyll');
     });
 
     it('does not apply to a folder with more than 50 pages, or with no page it can edit', () => {
@@ -235,6 +272,13 @@ describe('Astro', () => {
         const changes = changesOf(planRule('astro', folder, values()));
         expect(changes.map((change) => change.path)).toEqual(['src/pages/blog/post.astro', 'src/pages/index.astro']);
         expect(changes[1].after).toBe(`---\n---\n<html>\n    <body>\n        <h1>Hello</h1>\n        ${ASTRO_LINE}\n    </body>\n</html>\n`);
+    });
+
+    it('accepts a layout that ends with its own style block, as Astro files do', () => {
+        const folder = emptyTemporaryFolder();
+        const layout = '---\nconst { title } = Astro.props;\n---\n<html>\n    <body>\n        <slot />\n    </body>\n</html>\n\n<style>\n    body { margin: 0; }\n</style>\n';
+        write(folder, 'src/layouts/Base.astro', layout);
+        expect(changesOf(planRule('astro', folder, values()))[0].after).toBe(layout.replace('        <slot />\n    </body>', `        <slot />\n        ${ASTRO_LINE}\n    </body>`));
     });
 
     it('does not apply when nothing has exactly one body', () => {

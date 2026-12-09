@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseArguments } from './arguments.ts';
@@ -37,6 +37,17 @@ interface RunSetup {
     writeFile?: FileWriter;
     /** What the package manager does when it is run: true for success. */
     packageManager?: (command: string, args: readonly string[], folder: string) => boolean;
+    /**
+     * A package manager that takes its time: it is handed a promise that resolves when the installer stops it, and
+     * the function a signal handler calls (`interrupt`).
+     */
+    slowPackageManager?: (running: { folder: string; stopped: Promise<void>; interrupt: () => Promise<void> }) => Promise<boolean>;
+    /** Called for each file write, with the function a signal handler calls. Returns nothing: the file is then written. */
+    onWrite?: (file: string, interrupt: () => Promise<void>) => void;
+    /** No RONZA_API_URL: the installer talks to the real API's address, which this test sends to the stand-in. */
+    defaultApi?: boolean;
+    /** What `yarn --version` prints, or null when yarn does not answer. */
+    yarnVersion?: string | null;
 }
 
 interface RunOutcome {
@@ -58,10 +69,15 @@ async function run(folder: string, args: string[], setup: RunSetup = {}): Promis
     const commands: string[] = [];
     const sleeps: number[] = [];
     let time = 0;
+    let interrupt: (() => Promise<void>) | null = null;
+    async function interruptNow(): Promise<void> {
+        if (interrupt === null) throw new Error('a signal arrived, and the run had registered nothing to do about it');
+        await interrupt();
+    }
     const exitCode = await runInstaller({
         options: parsed.options,
         currentFolder: emptyTemporaryFolder(),
-        env: { RONZA_API_URL: standIn.url, RONZA_SITE_URL: standIn.url, ...setup.env },
+        env: setup.defaultApi ? { RONZA_SITE_URL: standIn.url, ...setup.env } : { RONZA_API_URL: standIn.url, RONZA_SITE_URL: standIn.url, ...setup.env },
         terminal: {
             interactive: setup.interactive ?? true,
             print(text) {
@@ -75,7 +91,8 @@ async function run(folder: string, args: string[], setup: RunSetup = {}): Promis
                 return next;
             },
         },
-        http: requestOverHttp,
+        // With no RONZA_API_URL the installer names the real API. No test may reach it: the call goes to the stand-in.
+        http: setup.defaultApi ? (call) => requestOverHttp({ ...call, url: call.url.replace('https://api.ronza.ai', standIn.url) }) : requestOverHttp,
         clock: {
             now: () => time,
             async sleep(milliseconds) {
@@ -88,11 +105,24 @@ async function run(folder: string, args: string[], setup: RunSetup = {}): Promis
             opened.push(address);
             return true;
         },
-        async runPackageManager(command, commandArguments, commandFolder) {
+        async runPackageManager(command, commandArguments, commandFolder, onStarted) {
             commands.push(`${command} ${commandArguments.join(' ')}`);
+            if (setup.slowPackageManager) {
+                const stopped = new Promise<void>((resolve) => onStarted(resolve));
+                return setup.slowPackageManager({ folder: commandFolder, stopped, interrupt: interruptNow });
+            }
             return setup.packageManager ? setup.packageManager(command, commandArguments, commandFolder) : true;
         },
-        writeFile: setup.writeFile,
+        askYarnVersion: () => setup.yarnVersion ?? null,
+        writeFile: setup.onWrite
+            ? (file, content) => {
+                setup.onWrite?.(file, interruptNow);
+                writeFileSync(file, content);
+            }
+            : setup.writeFile,
+        onInterruptible(registered) {
+            interrupt = registered;
+        },
     });
     return { exitCode, output: printed.join('\n'), questions, opened, commands, sleeps };
 }
@@ -177,7 +207,7 @@ describe('each rule, from the test project before to the exact files after', () 
     it('prints the package manager\'s command instead of running it with --no-package-install', async () => {
         const reactVite = await run(copyOfTestProject('react-vite'), UNATTENDED, { interactive: false });
         expect(reactVite.commands).toEqual([]);
-        expect(reactVite.output).toContain('pnpm add @ronza.ai/react');
+        expect(reactVite.output).toContain('Add the package: pnpm add --ignore-scripts @ronza.ai/react');
     });
 });
 
@@ -250,7 +280,9 @@ describe('a full run in a terminal', () => {
     it('runs the project\'s package manager for a rule that needs the package', async () => {
         const outcome = await run(copyOfTestProject('react-vite'), ['--no-wait'], { answers: ['y', ''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
-        expect(outcome.commands).toEqual(['pnpm add @ronza.ai/react']);
+        expect(outcome.commands).toEqual(['pnpm add --ignore-scripts @ronza.ai/react']);
+        // The exact command was shown before the yes.
+        expect(outcome.output.indexOf('pnpm add --ignore-scripts @ronza.ai/react')).toBeLessThan(outcome.output.indexOf('Make this change?'));
     });
 
     it('changes nothing when the person says no to the diff', async () => {
@@ -463,7 +495,7 @@ describe('a step that fails', () => {
             },
         });
         expect(outcome.exitCode).toBe(1);
-        expect(outcome.output).toContain('pnpm add @ronza.ai/react');
+        expect(outcome.output).toContain('pnpm add --ignore-scripts @ronza.ai/react');
         expect(snapshotOfFolder(folder)).toEqual(before);
         expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
     });
@@ -480,7 +512,7 @@ describe('a step that fails', () => {
             },
         });
         expect(outcome.exitCode).toBe(1);
-        expect(outcome.output).toContain('pnpm add @ronza.ai/react');
+        expect(outcome.output).toContain('pnpm add --ignore-scripts @ronza.ai/react');
         expect(outcome.output).toContain('could not even be started');
         expect(snapshotOfFolder(folder)).toEqual(before);
         expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
@@ -533,14 +565,76 @@ describe('the sign-in', () => {
         expect(standIn.requestsTo('/v1/oauth/token').length).toBeLessThanOrEqual(180);
     });
 
-    it('stops on any other error', async () => {
-        standIn.script.tokenAnswers = ['server_error'];
+    it('stops on any other refusal of the token endpoint', async () => {
+        standIn.script.tokenAnswers = ['invalid_grant'];
         const folder = copyOfTestProject('html');
         const before = snapshotOfFolder(folder);
         const outcome = await run(folder, [], { answers: ['y', ''] });
         expect(outcome.exitCode).toBe(1);
         expect(standIn.requestsTo('/v1/oauth/token')).toHaveLength(1);
         expect(snapshotOfFolder(folder)).toEqual(before);
+    });
+
+    it('asks again after a server error or a "too many requests", waiting as long as Retry-After says, and signs in', async () => {
+        standIn.script.tokenAnswers = ['pending'];
+        standIn.script.instead['POST /v1/oauth/token'] = [{ status: 500 }, { status: 429, retryAfter: '7' }, { status: 503, retryAfter: '2' }];
+        const folder = copyOfTestProject('html');
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        // 5 s before the first try; 5 s after an error that names no wait; 7 s as asked; never sooner than the interval.
+        expect(outcome.sleeps).toEqual([5000, 5000, 7000, 5000, 5000]);
+        expect(standIn.requestsTo('/v1/oauth/token')).toHaveLength(5);
+        expect(snapshotOfFolder(folder)).toMatchObject(EXPECTED_AFTER.html);
+    });
+
+    it('keeps asking through server errors until the code expires, and no longer', async () => {
+        standIn.script.insteadForever['POST /v1/oauth/token'] = { status: 503 };
+        const outcome = await run(copyOfTestProject('html'), [], { answers: ['y', ''] });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('expired');
+        expect(standIn.requestsTo('/v1/oauth/token').length).toBeGreaterThan(100);
+        expect(standIn.requestsTo('/v1/oauth/token').length).toBeLessThanOrEqual(180);
+    });
+
+    it('asks the install calls again after a server error, for up to a minute', async () => {
+        standIn.script.instead['GET /v1/install/agent'] = [{ status: 503 }, { status: 429, retryAfter: '2' }];
+        standIn.script.instead['POST /v1/install/watch'] = [{ status: 502 }];
+        standIn.script.instead['GET /v1/install/sightings'] = [{ status: 500, retryAfter: '1' }];
+        const folder = copyOfTestProject('html');
+        const outcome = await run(folder, ['--yes'], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.sleeps).toEqual([5000, 5000, 2000, 5000, 1000]);
+        expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
+
+        standIn.script.insteadForever['GET /v1/install/agent'] = { status: 503 };
+        const other = copyOfTestProject('html');
+        const before = snapshotOfFolder(other);
+        const stuck = await run(other, ['--yes'], { interactive: false });
+        expect(stuck.exitCode).toBe(1);
+        expect(snapshotOfFolder(other)).toEqual(before);
+        // One try, then one every 5 seconds for a minute.
+        expect(stuck.sleeps.filter((milliseconds) => milliseconds === 5000).length).toBe(13);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN, STAND_IN_TOKEN]);
+    });
+
+    it('says that the agent is not published when it was unpublished after the approval', async () => {
+        standIn.script.instead['GET /v1/install/agent'] = [{ status: 409, body: { error: 'This agent is not published. Publish it in Ronza Chat, then run the installer again.', code: 'agent_not_published' } }];
+        const folder = copyOfTestProject('html');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('This agent is not published. Publish it in Ronza Chat, then run the installer again.');
+        expect(outcome.sleeps).toEqual([5000]);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+    });
+
+    it('prints the server\'s own sentence for any other refusal that has a code, cleaned', async () => {
+        standIn.script.instead['GET /v1/install/agent'] = [{ status: 403, body: { error: 'Your role in this workspace\u001b[2J can no longer see this agent.', code: 'agent_not_visible' } }];
+        const outcome = await run(copyOfTestProject('html'), UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('Your role in this workspace[2J can no longer see this agent.');
+        expect(outcome.output).not.toContain('\u001b');
     });
 
     it('prints the address with the code in it and opens nothing over SSH, in CI, or with no terminal', async () => {
@@ -688,19 +782,12 @@ describe('waiting for the agent to load', () => {
         expect(standIn.requestsTo('/v1/install/sightings')).toHaveLength(4);
     });
 
-    it('confirms a new website that was not live before, and a developer machine even when it was', async () => {
-        standIn.script.alreadySeenOn = ['https://www.acme.example', 'http://localhost:5173', 'http://192.168.1.20:3000'];
+    it('confirms a new website that was not live before', async () => {
+        standIn.script.alreadySeenOn = ['https://www.acme.example', 'http://localhost:5173'];
         standIn.script.sightings = [[{ kind: 'seen', origin: 'https://staging.acme.example', channel: 'bubble', at: '2026-01-01T10:00:00.000Z' }]];
         const fresh = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
         expect(fresh.exitCode, fresh.output).toBe(0);
         expect(fresh.output).toContain('Seen on https://staging.acme.example. The agent is installed.');
-
-        for (const origin of ['http://localhost:5173', 'http://192.168.1.20:3000']) {
-            standIn.script.sightings = [[{ kind: 'seen', origin, channel: 'bubble', at: '2026-01-01T10:00:00.000Z' }]];
-            const local = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
-            expect(local.exitCode, local.output).toBe(0);
-            expect(local.output).toContain(`Seen on ${origin}. The agent is installed.`);
-        }
     });
 
     it('still reports a refusal while the agent loads on a website where it was already live', async () => {
@@ -753,4 +840,226 @@ describe('waiting for the agent to load', () => {
         expect(standIn.requestsTo('/v1/install/watch')).toHaveLength(1);
         expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
     });
+});
+
+describe('the addresses the server may name', () => {
+    const LOCAL_LINE = `<script async src="http://localhost:4010/w/${TEST_KEY}.js"></script>`;
+
+    it('with the real API, the line is on cdn.ronza.ai and the approval page on app.ronza.ai, and no script origin is written', async () => {
+        const folder = copyOfTestProject('react-vite');
+        const outcome = await run(folder, ['--no-wait', '--no-package-install'], { answers: ['y', ''], defaultApi: true });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.opened).toEqual([STAND_IN_VERIFICATION_ADDRESS]);
+        expect(readFileSync(path.join(folder, 'src/main.tsx'), 'utf8')).toContain(`<RonzaWidget agentKey="${TEST_KEY}" />`);
+        expect(outcome.output).not.toContain('RONZA_API_URL');
+    });
+
+    it('with the real API, refuses an install line on any other host and writes nothing', async () => {
+        for (const line of [LOCAL_LINE, `<script async src="https://cdn.ronza.ai.example/w/${TEST_KEY}.js"></script>`, `<script async src="http://cdn.ronza.ai/w/${TEST_KEY}.js"></script>`]) {
+            standIn.script.agent = { ...agentAnswer(), channels: { bubble: { on: true, line }, center: { on: false, line: TEST_CENTER_LINE } } };
+            const folder = copyOfTestProject('html');
+            const before = snapshotOfFolder(folder);
+            const outcome = await run(folder, UNATTENDED, { interactive: false, defaultApi: true });
+            expect(outcome.exitCode, line).toBe(1);
+            expect(outcome.output).toContain('not on https://cdn.ronza.ai');
+            expect(snapshotOfFolder(folder)).toEqual(before);
+        }
+        expect(standIn.revoked).toHaveLength(3);
+    });
+
+    it('with the real API, refuses an approval page on any other host: nothing is opened, nothing is asked for', async () => {
+        for (const address of ['https://app.ronza.ai.example/device', 'http://app.ronza.ai/device', 'https://ronza.ai/device']) {
+            standIn.script.verificationAddress = address;
+            const folder = copyOfTestProject('html');
+            const before = snapshotOfFolder(folder);
+            const outcome = await run(folder, [], { answers: ['y'], defaultApi: true });
+            expect(outcome.exitCode, address).toBe(1);
+            expect(outcome.output).toContain('https://app.ronza.ai');
+            expect(outcome.output).not.toContain(address);
+            expect(outcome.opened).toEqual([]);
+            expect(snapshotOfFolder(folder)).toEqual(before);
+        }
+        expect(standIn.requestsTo('/v1/oauth/token')).toEqual([]);
+    });
+
+    it('with RONZA_API_URL set, takes another host and says which script address it writes', async () => {
+        standIn.script.agent = { ...agentAnswer(), channels: { bubble: { on: true, line: LOCAL_LINE }, center: { on: false, line: TEST_CENTER_LINE } } };
+        standIn.script.verificationAddress = 'http://localhost:5174/device';
+        const folder = copyOfTestProject('react-vite');
+        const outcome = await run(folder, ['--no-wait', '--no-package-install'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.opened).toEqual(['http://localhost:5174/device']);
+        expect(outcome.output).toContain(`RONZA_API_URL is set: the script address written into this project is http://localhost:4010/w/${TEST_KEY}.js`);
+        expect(readFileSync(path.join(folder, 'src/main.tsx'), 'utf8')).toContain(`<RonzaWidget agentKey="${TEST_KEY}" scriptOrigin="http://localhost:4010" />`);
+    });
+});
+
+describe('a load on an address where the agent has loaded before', () => {
+    it('on a developer\'s machine, ends the wait and says honestly what was seen', async () => {
+        for (const origin of ['http://localhost:5173', 'http://192.168.1.20:3000', 'https://shop.acme.test']) {
+            standIn.script.alreadySeenOn = ['https://www.acme.example', origin];
+            standIn.script.sightings = [[{ kind: 'seen', origin, channel: 'bubble', at: '2026-01-01T10:00:00.000Z' }]];
+            const outcome = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
+            expect(outcome.exitCode, outcome.output).toBe(0);
+            expect(outcome.output).toContain(`Seen on ${origin}, where the agent has loaded before. If that is this project, the agent is installed.`);
+            expect(outcome.output).not.toContain(`Seen on ${origin}. The agent is installed.`);
+            expect(standIn.requestsTo('/v1/install/sightings').length).toBeLessThan(5);
+        }
+    });
+
+    it('prefers a load that proves the install over one that only may', async () => {
+        standIn.script.alreadySeenOn = ['http://localhost:5173'];
+        standIn.script.sightings = [[SEEN_ON_LOCALHOST, { kind: 'seen', origin: 'http://localhost:4321', channel: 'bubble', at: '2026-01-01T10:00:00.000Z' }]];
+        const outcome = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
+        expect(outcome.output).toContain('Seen on http://localhost:4321. The agent is installed.');
+        expect(outcome.output).not.toContain('has loaded before');
+    });
+});
+
+describe('the command that adds the package', () => {
+    it('is shown in full before the yes, and runs no install scripts', async () => {
+        const outcome = await run(copyOfTestProject('react-vite'), ['--dry-run'], { interactive: false });
+        expect(outcome.exitCode).toBe(0);
+        expect(outcome.output).toContain('  pnpm add --ignore-scripts @ronza.ai/react');
+        expect(outcome.output).toContain('install scripts');
+    });
+
+    it('follows the project\'s yarn: --ignore-scripts for yarn 1, --mode=skip-build for yarn 2 and later', async () => {
+        function yarnProject(files: Record<string, string>): string {
+            const folder = copyOfTestProject('react-vite');
+            rmSync(path.join(folder, 'pnpm-lock.yaml'));
+            write(folder, 'yarn.lock', '');
+            for (const [file, content] of Object.entries(files)) write(folder, file, content);
+            return folder;
+        }
+        const classic = await run(yarnProject({ 'yarn.lock': '# yarn lockfile v1\n' }), ['--yes', '--no-wait'], { interactive: false });
+        expect(classic.commands).toEqual(['yarn add --ignore-scripts @ronza.ai/react']);
+        const berry = await run(yarnProject({ '.yarnrc.yml': 'nodeLinker: node-modules\n' }), ['--yes', '--no-wait'], { interactive: false });
+        expect(berry.commands).toEqual(['yarn add --mode=skip-build @ronza.ai/react']);
+        const asked = await run(yarnProject({}), ['--yes', '--no-wait'], { interactive: false, yarnVersion: '3.6.4' });
+        expect(asked.commands).toEqual(['yarn add --mode=skip-build @ronza.ai/react']);
+        const silent = await run(yarnProject({}), ['--yes', '--no-wait'], { interactive: false, yarnVersion: null });
+        expect(silent.commands).toEqual(['yarn add --ignore-scripts @ronza.ai/react']);
+    });
+});
+
+describe('a project inside a larger repository', () => {
+    it('gets package.json and the lockfiles of every folder up to the top of the repository put back when the package manager fails', async () => {
+        const repository = emptyTemporaryFolder();
+        write(repository, 'package.json', '{ "name": "the-repository", "private": true }\n');
+        write(repository, 'pnpm-lock.yaml', 'lockfileVersion: 9\n');
+        write(repository, 'apps/package.json', '{ "name": "the-apps", "private": true }\n');
+        const folder = path.join(repository, 'apps', 'site');
+        cpSync(copyOfTestProject('react-vite'), folder, { recursive: true });
+        rmSync(path.join(folder, 'pnpm-lock.yaml'));
+        const before = snapshotOfFolder(repository);
+        const outcome = await run(folder, ['--yes', '--no-wait'], {
+            interactive: false,
+            git: { kind: 'clean', root: repository },
+            packageManager(_command, _arguments, commandFolder) {
+                writeFileSync(path.join(commandFolder, 'package.json'), '{ "half": "written" }');
+                writeFileSync(path.join(repository, 'apps', 'package.json'), '{ "half": "written" }');
+                writeFileSync(path.join(repository, 'apps', 'pnpm-lock.yaml'), 'new here');
+                writeFileSync(path.join(repository, 'pnpm-lock.yaml'), 'half written');
+                writeFileSync(path.join(repository, 'package.json'), '{ "half": "written" }');
+                return false;
+            },
+        });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.commands).toEqual(['pnpm add --ignore-scripts @ronza.ai/react']);
+        expect(snapshotOfFolder(repository)).toEqual(before);
+    });
+});
+
+describe('a signal while the change is being made', () => {
+    it('during the package manager: it is stopped, every file is put back, the token is revoked', async () => {
+        const folder = copyOfTestProject('react-vite');
+        const before = snapshotOfFolder(folder);
+        let stoppedByTheInstaller = false;
+        const outcome = await run(folder, ['--yes', '--no-wait'], {
+            interactive: false,
+            async slowPackageManager({ folder: commandFolder, stopped, interrupt }) {
+                writeFileSync(path.join(commandFolder, 'package.json'), '{ "half": "written" }');
+                writeFileSync(path.join(commandFolder, 'package-lock.json'), '{}');
+                // The signal arrives now. Its handler runs beside the package manager, which only ends when it is stopped.
+                const handled = interrupt();
+                await stopped;
+                stoppedByTheInstaller = true;
+                // What a package manager may still write on its way out.
+                writeFileSync(path.join(commandFolder, 'package.json'), '{ "more": "written" }');
+                void handled;
+                return false;
+            },
+        });
+        expect(stoppedByTheInstaller).toBe(true);
+        expect(outcome.exitCode).toBe(130);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+        expect(outcome.output).toContain('Every file was put back as it was');
+        // Nothing after the signal: no file written, no wait started.
+        expect(readFileSync(path.join(folder, 'src/main.tsx'), 'utf8')).toBe(testProjectFile('react-vite', 'src/main.tsx'));
+        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
+    });
+
+    it('during the file writes: every file is put back, the new file is removed, the token is revoked', async () => {
+        const folder = copyOfTestProject('nextjs');
+        const before = snapshotOfFolder(folder);
+        let signals = 0;
+        const outcome = await run(folder, ['--yes'], {
+            interactive: false,
+            packageManager(_command, _arguments, commandFolder) {
+                writeFileSync(path.join(commandFolder, 'package.json'), '{ "dependencies": { "@ronza.ai/react": "^0.2.0" } }');
+                return true;
+            },
+            onWrite(file, interrupt) {
+                // A signal that arrives while the files are being written is handled as soon as the writing lets go.
+                if (file.endsWith('layout.tsx')) {
+                    signals += 1;
+                    setImmediate(() => void interrupt());
+                }
+            },
+        });
+        expect(signals).toBe(1);
+        expect(outcome.exitCode).toBe(130);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
+    });
+});
+
+describe('what is printed from the project and from git', () => {
+    it('carries no control characters', async () => {
+        const folder = copyOfTestProject('html');
+        write(folder, 'index.html', testProjectFile('html', 'index.html').replace('        </main>', '        </main>\u001b[2J<!-- wiped -->'));
+        write(folder, 'pa\u001b[31mrt.html', fixture('html/no-closing-body.html'));
+        const outcome = await run(folder, ['--dry-run'], { git: { kind: 'changes', root: folder, entries: ['?? no\u001b]0;owned\u0007tes.txt'] }, answers: ['y'] });
+        expect(outcome.exitCode).toBe(0);
+        expect(outcome.output).not.toContain('\u001b');
+        expect(outcome.output).not.toContain('\u0007');
+        expect(outcome.output).toContain('?? no]0;ownedtes.txt');
+        expect(outcome.output).toContain('         </main>[2J<!-- wiped -->');
+        expect(outcome.output).toContain('Left as it is: pa[31mrt.html');
+    });
+});
+
+describe('the token and the device code', () => {
+    for (const project of Object.keys(EXPECTED_AFTER)) {
+        it(`are never printed in a full run on the ${project} project, whatever happens in it`, async () => {
+            standIn.script.tokenAnswers = ['pending', 'slow_down'];
+            standIn.script.instead['GET /v1/install/sightings'] = [{ status: 503 }];
+            const secrets = [STAND_IN_TOKEN, STAND_IN_TOKEN.slice(4), STAND_IN_DEVICE_CODE];
+            const done = await run(copyOfTestProject(project), [], { answers: ['y', ''] });
+            expect(done.exitCode, done.output).toBe(0);
+            // A run whose agent read is refused, and one whose write fails: the paths that print what went wrong.
+            standIn.script.instead['GET /v1/install/agent'] = [{ status: 403, body: { error: 'No.', code: 'refused' } }];
+            const refused = await run(copyOfTestProject(project), [], { answers: ['y', ''] });
+            const failed = await run(copyOfTestProject(project), ['--no-wait'], { answers: ['y', ''], packageManager: () => false, writeFile: () => { throw new Error('EACCES'); } });
+            for (const outcome of [done, refused, failed]) {
+                expect(outcome.output).toContain('one-time code');
+                for (const secret of secrets) expect(outcome.output).not.toContain(secret);
+            }
+            expect(refused.exitCode).toBe(1);
+            expect(failed.exitCode).toBe(1);
+        });
+    }
 });

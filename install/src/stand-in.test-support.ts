@@ -15,7 +15,15 @@ export const STAND_IN_VERIFICATION_ADDRESS = 'https://app.ronza.ai/device';
 
 export const STAND_IN_PROMPT = 'Add the Ronza chat agent to this website.\n\nThis is the install line of the agent:\n\n<script async src="https://cdn.ronza.ai/w/pk_YOUR_PUBLIC_KEY.js"></script>\n\nRules:\n- Add the agent once.';
 
-export type TokenAnswer = 'pending' | 'slow_down' | 'approve' | 'denied' | 'expired' | 'server_error';
+export type TokenAnswer = 'pending' | 'slow_down' | 'approve' | 'denied' | 'expired' | 'server_error' | 'invalid_grant';
+
+/** An answer the stand-in gives in place of its usual one, once. */
+export interface OneAnswer {
+    readonly status: number;
+    /** The value of a Retry-After header, when the answer carries one. */
+    readonly retryAfter?: string;
+    readonly body?: unknown;
+}
 
 export interface Sighting {
     readonly kind: 'seen' | 'refused';
@@ -43,6 +51,13 @@ export interface StandInScript {
     promptPage: string | null;
     /** The addresses where the agent was already loading before the watch began. Undefined: the answer has no such field. */
     alreadySeenOn?: string[];
+    /** Answers given first, in order, for a call named as `METHOD /path`; after the last, the usual answer. `forever` repeats one. */
+    instead: Record<string, OneAnswer[]>;
+    insteadForever: Record<string, OneAnswer>;
+    /** Where the sign-in says the approval page is. */
+    verificationAddress: string;
+    /** How long the stand-in takes to answer a revoke. */
+    revokeDelayMilliseconds: number;
     /** The poll interval the sign-in names. 5 as in production; a test that waits in real time sets 1. */
     intervalSeconds: number;
     /** Called for every request, after it is recorded. */
@@ -86,6 +101,10 @@ export async function startStandIn(overrides: Partial<StandInScript> = {}): Prom
         agent: agentAnswer(),
         sightings: [[SEEN_ON_LOCALHOST]],
         intervalSeconds: 5,
+        instead: {},
+        insteadForever: {},
+        verificationAddress: STAND_IN_VERIFICATION_ADDRESS,
+        revokeDelayMilliseconds: 0,
         promptPage: `# Add your agent with an AI coding assistant\n\nCopy this prompt:\n\n\`\`\`text\n${STAND_IN_PROMPT}\n\`\`\`\n\nThen check the page.\n\n\`\`\`text\nnot this block\n\`\`\`\n`,
         ...overrides,
     };
@@ -110,6 +129,12 @@ export async function startStandIn(overrides: Partial<StandInScript> = {}): Prom
                 response.writeHead(status, { 'content-type': contentType });
                 response.end(typeof value === 'string' ? value : JSON.stringify(value));
             }
+            const once = script.instead[route]?.shift() ?? script.insteadForever[route];
+            if (once) {
+                response.writeHead(once.status, { 'content-type': 'application/json', ...(once.retryAfter === undefined ? {} : { 'retry-after': once.retryAfter }) });
+                response.end(JSON.stringify(once.body ?? { error: 'server_error' }));
+                return;
+            }
             function authorized(): boolean {
                 return headers.authorization === `Bearer ${STAND_IN_TOKEN}` && tokenIsGood && script.agent !== 'unauthorized';
             }
@@ -120,8 +145,8 @@ export async function startStandIn(overrides: Partial<StandInScript> = {}): Prom
                 return answer(200, {
                     device_code: STAND_IN_DEVICE_CODE,
                     user_code: STAND_IN_USER_CODE,
-                    verification_uri: STAND_IN_VERIFICATION_ADDRESS,
-                    verification_uri_complete: `${STAND_IN_VERIFICATION_ADDRESS}?code=${STAND_IN_USER_CODE}`,
+                    verification_uri: script.verificationAddress,
+                    verification_uri_complete: `${script.verificationAddress}?code=${STAND_IN_USER_CODE}`,
                     expires_in: 900,
                     interval: script.intervalSeconds,
                 });
@@ -136,6 +161,7 @@ export async function startStandIn(overrides: Partial<StandInScript> = {}): Prom
                 if (next === 'denied') return answer(400, { error: 'access_denied' });
                 if (next === 'expired') return answer(400, { error: 'expired_token' });
                 if (next === 'server_error') return answer(500, { error: 'server_error', error_description: 'Something broke.' });
+                if (next === 'invalid_grant') return answer(400, { error: 'invalid_grant' });
                 tokenIsGood = true;
                 sightingPolls = 0;
                 return answer(200, { access_token: STAND_IN_TOKEN, token_type: 'Bearer', expires_in: 3600, scope: 'install:read' });
@@ -144,6 +170,10 @@ export async function startStandIn(overrides: Partial<StandInScript> = {}): Prom
                 const token = form.get('token');
                 if (isForm && token) revoked.push(token);
                 if (token === STAND_IN_TOKEN) tokenIsGood = false;
+                if (script.revokeDelayMilliseconds > 0) {
+                    setTimeout(() => answer(200, {}), script.revokeDelayMilliseconds);
+                    return undefined;
+                }
                 return answer(200, {});
             }
             if (route === 'GET /v1/install/agent') {

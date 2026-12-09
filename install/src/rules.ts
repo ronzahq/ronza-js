@@ -2,8 +2,8 @@ import path from 'node:path';
 import { isFile, listFiles, readText } from './files.ts';
 import type { InstallValues } from './install-values.ts';
 import { addChatToLayout, addWidgetToEntry, chatComponentSource, styleOfSource } from './jsx.ts';
-import { insertAboveClosingBody, countClosingBodies } from './markup.ts';
-import { htmlPages, nextRootLayouts, type RuleName } from './project.ts';
+import { insertAboveClosingBody, countClosingBodies, type ClosingBodyOptions } from './markup.ts';
+import { htmlPages, nextRootLayouts, readProject, staticSiteGenerator, type RuleName } from './project.ts';
 import { addScriptToPugBody, countPugBodies, pugExtendsTargets } from './pug.ts';
 
 /**
@@ -41,6 +41,7 @@ const MOST_PAGES = 50;
 const WHY_NOT_ONE_BODY = {
     'no-closing-body': 'it has no closing body tag',
     'several-closing-bodies': 'it has more than one closing body tag',
+    'content-after-closing-body': 'more of the page follows its closing body tag',
 } as const;
 const NOT_TEXT = 'it is not UTF-8 text, or it is larger than 2 MB';
 
@@ -52,7 +53,7 @@ function widgetElement(values: InstallValues): string {
 }
 
 /** The line above the closing body tag of each of `files`; the ones without exactly one such tag are left out. */
-function lineInEachFile(folder: string, files: readonly string[], line: string): RulePlan {
+function lineInEachFile(folder: string, files: readonly string[], line: string, options: ClosingBodyOptions = {}): RulePlan {
     const changes: FileChange[] = [];
     const leftOut: Array<{ path: string; why: string }> = [];
     for (const file of files) {
@@ -61,7 +62,7 @@ function lineInEachFile(folder: string, files: readonly string[], line: string):
             leftOut.push({ path: file, why: NOT_TEXT });
             continue;
         }
-        const result = insertAboveClosingBody(before, line);
+        const result = insertAboveClosingBody(before, line, options);
         if (result.ok) changes.push({ path: file, before, after: result.text });
         else leftOut.push({ path: file, why: WHY_NOT_ONE_BODY[result.reason] });
     }
@@ -73,13 +74,20 @@ function lineInEachFile(folder: string, files: readonly string[], line: string):
 }
 
 /**
- * Plain HTML: the line in every `.html` page of the folder and of its direct sub-folders. Not deeper, and not in
- * node_modules, dist, build or hidden folders: those hold copies and build output. A folder with more than 50 pages
- * is left alone: that many pages come from a generator, and the line belongs in its template.
+ * Plain HTML: the line in every `.html` page of the folder and of its direct sub-folders. Not deeper, and never in
+ * a page a build wrote: not in node_modules, the usual output folders or hidden folders, not in a page git ignores,
+ * and not at all in the project of a static-site generator, where the line belongs in a template. A folder with
+ * more than 50 pages is left alone for the same reason.
  */
 function planHtml(folder: string, values: InstallValues): RulePlan {
-    const pages = htmlPages(folder);
-    if (pages.length === 0) return { kind: 'does-not-apply', why: 'There is no .html page in this folder or one level down.' };
+    const reading = readProject(folder);
+    if (!reading.ok) return { kind: 'does-not-apply', why: reading.problem };
+    const generator = staticSiteGenerator(reading.project);
+    if (generator !== null) {
+        return { kind: 'does-not-apply', why: `This is a ${generator} project: its pages are made from templates, and the line belongs in the layout or template every page shares.` };
+    }
+    const pages = htmlPages(reading.project);
+    if (pages.length === 0) return { kind: 'does-not-apply', why: 'There is no .html page of the project\'s own in this folder or one level down.' };
     if (pages.length > MOST_PAGES) {
         return { kind: 'does-not-apply', why: `There are more than ${MOST_PAGES} .html pages here. Pages in that number are usually made by a generator: the line belongs in its layout or template.` };
     }
@@ -172,11 +180,12 @@ function planAstro(folder: string, values: InstallValues): RulePlan {
     });
     const isAstroFile = (name: string) => name.endsWith('.astro');
     const layouts = withBody(listFiles(folder, 'src/layouts', { depth: 4, keep: isAstroFile, atMost: 200 }));
-    if (layouts.length > 0) return lineInEachFile(folder, layouts, line);
+    // An Astro file may end with its own style and script blocks, after the page's markup.
+    if (layouts.length > 0) return lineInEachFile(folder, layouts, line, { blocksMayFollow: true });
     const pages = withBody(listFiles(folder, 'src/pages', { depth: 6, keep: isAstroFile, atMost: 2000 }));
     if (pages.length === 0) return { kind: 'does-not-apply', why: 'No .astro file under src/layouts or src/pages has a body tag.' };
     if (pages.length > MOST_PAGES) return { kind: 'does-not-apply', why: `More than ${MOST_PAGES} pages have a body tag of their own and no layout has one.` };
-    return lineInEachFile(folder, pages, line);
+    return lineInEachFile(folder, pages, line, { blocksMayFollow: true });
 }
 
 /** The project file a Pug `extends` names, among the templates that exist. */

@@ -6,6 +6,7 @@ describe('an address on a developer\'s own machine or network', () => {
         const local = [
             'http://localhost:5173', 'http://localhost', 'https://app.localhost:3000', 'http://127.0.0.1:8080', 'http://127.12.0.9', 'http://[::1]:4321',
             'http://0.0.0.0:3000', 'http://10.0.0.5:3000', 'http://172.16.0.1', 'http://172.31.255.254:8000', 'http://192.168.1.20:3000', 'HTTP://LOCALHOST:5173',
+            'http://acme.test', 'https://shop.acme.test:8443', 'http://my-laptop.local:3000', 'https://acme.local',
         ];
         for (const address of local) expect(isDeveloperMachineAddress(address), address).toBe(true);
     });
@@ -14,6 +15,7 @@ describe('an address on a developer\'s own machine or network', () => {
         const elsewhere = [
             'https://www.acme.example', 'https://localhost.acme.example', 'https://notlocalhost', 'http://172.15.0.1', 'http://172.32.0.1', 'http://192.169.1.1',
             'http://11.0.0.1', 'http://128.0.0.1', 'http://[2001:db8::1]', 'https://10.example', 'not an address', '',
+            'https://test', 'https://local', 'https://acme.test.example', 'https://acme.local.example', 'https://contest', 'https://www.thelocal',
         ];
         for (const address of elsewhere) expect(isDeveloperMachineAddress(address), address).toBe(false);
     });

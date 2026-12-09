@@ -17,6 +17,23 @@ export interface HttpCall {
 export interface HttpAnswer {
     readonly status: number;
     readonly body: string;
+    /** What a Retry-After header asks for, in seconds; null when the answer has none. */
+    readonly retryAfterSeconds: number | null;
+}
+
+/** A Retry-After header: a number of seconds, or a date. */
+export function secondsOfRetryAfter(header: string | undefined, now: number = Date.now()): number | null {
+    if (header === undefined) return null;
+    const text = header.trim();
+    if (/^\d+$/.test(text)) return Number(text);
+    // An HTTP date ends in GMT. Anything else (a word, a negative number) is not a Retry-After.
+    const date = /GMT$/i.test(text) ? Date.parse(text) : Number.NaN;
+    return Number.isNaN(date) ? null : Math.max(0, Math.ceil((date - now) / 1000));
+}
+
+/** True for an answer that says "not now": too many requests, or an error of the server's own. Worth asking again. */
+export function isPassing(status: number): boolean {
+    return status === 429 || (status >= 500 && status <= 599);
 }
 
 export type HttpClient = (call: HttpCall) => Promise<HttpAnswer>;
@@ -62,7 +79,13 @@ function requestOnce(call: HttpCall): Promise<HttpAnswer & { readonly location: 
             });
             incoming.on('end', () => {
                 const location = incoming.headers.location;
-                resolve({ status: incoming.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8'), location: typeof location === 'string' ? location : null });
+                const retryAfter = incoming.headers['retry-after'];
+                resolve({
+                    status: incoming.statusCode ?? 0,
+                    body: Buffer.concat(chunks).toString('utf8'),
+                    retryAfterSeconds: secondsOfRetryAfter(typeof retryAfter === 'string' ? retryAfter : undefined),
+                    location: typeof location === 'string' ? location : null,
+                });
             });
             incoming.on('error', reject);
         });
@@ -78,7 +101,7 @@ export const requestOverHttp: HttpClient = async (call) => {
     for (let redirects = 0; ; redirects += 1) {
         const answer = await requestOnce(current);
         const redirected = answer.status >= 301 && answer.status <= 308 && answer.location !== null;
-        if (!redirected || call.method !== 'GET' || redirects >= MOST_REDIRECTS || call.bearerToken) return { status: answer.status, body: answer.body };
+        if (!redirected || call.method !== 'GET' || redirects >= MOST_REDIRECTS || call.bearerToken) return { status: answer.status, body: answer.body, retryAfterSeconds: answer.retryAfterSeconds };
         current = { ...call, url: new URL(answer.location ?? '', current.url).toString() };
     }
 };

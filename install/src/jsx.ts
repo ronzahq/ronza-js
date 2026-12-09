@@ -49,11 +49,17 @@ function visit(node: AstNode, parent: AstNode | null, onNode: (node: AstNode, pa
     }
 }
 
-function parseProgram(source: string, fileName: string): AstNode | null {
+/** What the parser found: the program, and every comment with its position. */
+interface ParsedSource {
+    readonly program: AstNode;
+    readonly comments: readonly AstNode[];
+}
+
+function parseSource(source: string, fileName: string): ParsedSource | null {
     const typescript = /\.(tsx|ts|mts|cts)$/i.test(fileName);
     try {
         const file = parse(source, { sourceType: 'module', plugins: typescript ? ['typescript', 'jsx'] : ['jsx'] });
-        return file.program as unknown as AstNode;
+        return { program: file.program as unknown as AstNode, comments: (file.comments ?? []) as unknown as AstNode[] };
     } catch {
         return null;
     }
@@ -84,22 +90,48 @@ export function styleOfSource(source: string): SourceStyle {
     };
 }
 
-/** The import line, placed after the last import; or first in a file that has none (after its directives). */
-function importEdit(source: string, program: AstNode, specifier: string, packageName: string, style: SourceStyle): TextEdit {
+/**
+ * The end of the line that holds `from`, for adding a line after a statement. A comment that begins on that line and
+ * runs over the following lines is stepped over, so the new line never lands inside it. Null when something other
+ * than white space and comments stands between `from` and that end: the caller then adds right at `from`.
+ */
+function endOfLineOutsideComments(source: string, comments: readonly AstNode[], from: number): number | null {
+    let at = endOfLine(source, from);
+    for (let steps = 0; steps < 100; steps += 1) {
+        const running = comments.find((comment) => comment.start < at && comment.end > at);
+        if (!running) break;
+        at = endOfLine(source, running.end);
+    }
+    let between = source.slice(from, at);
+    for (const comment of comments) {
+        if (comment.start >= from && comment.end <= at) between = between.replace(source.slice(comment.start, comment.end), '');
+    }
+    return /^\s*$/.test(between) ? at : null;
+}
+
+/**
+ * The import line, placed by the parser's own positions: after the last import; or, in a file that has none, after
+ * its directives (`'use client'`); or else just before the first statement, which leaves a byte-order mark, a
+ * hashbang and the comments at the top of the file where they are.
+ */
+function importEdit(source: string, parsed: ParsedSource, specifier: string, packageName: string, style: SourceStyle): TextEdit {
+    const { program, comments } = parsed;
     const importLine = `import { ${specifier} } from ${style.quote}${packageName}${style.quote}${style.semicolons ? ';' : ''}`;
     const imports = nodesOf(program, 'body').filter((node) => node.type === 'ImportDeclaration');
     const lastImport = imports[imports.length - 1];
     if (lastImport) {
-        const at = endOfLine(source, lastImport.end);
+        const at = endOfLineOutsideComments(source, comments, lastImport.end) ?? lastImport.end;
         return { start: at, end: at, text: style.lineEnding + importLine };
     }
     const directives = nodesOf(program, 'directives');
     const lastDirective = directives[directives.length - 1];
     if (lastDirective) {
-        const at = endOfLine(source, lastDirective.end);
+        const at = endOfLineOutsideComments(source, comments, lastDirective.end) ?? lastDirective.end;
         return { start: at, end: at, text: style.lineEnding + style.lineEnding + importLine };
     }
-    return { start: 0, end: 0, text: importLine + style.lineEnding + style.lineEnding };
+    const firstStatement = nodesOf(program, 'body')[0];
+    const at = firstStatement ? firstStatement.start : source.length;
+    return { start: at, end: at, text: importLine + style.lineEnding + style.lineEnding };
 }
 
 /** Puts `element` right after `node`: on a new line with the same indentation when the node has its line to itself, otherwise directly behind it. */
@@ -181,8 +213,9 @@ function childrenThatCount(node: AstNode): AstNode[] {
  * wrappers (StrictMode, providers) that already wrap it. The file must call `render(...)` with JSX exactly once.
  */
 export function addWidgetToEntry(source: string, options: { fileName: string; widgetElement: string }): EntryResult {
-    const program = parseProgram(source, options.fileName);
-    if (!program) return { ok: false, reason: 'not-readable-as-code' };
+    const parsed = parseSource(source, options.fileName);
+    if (!parsed) return { ok: false, reason: 'not-readable-as-code' };
+    const { program } = parsed;
 
     const renderedTrees: AstNode[] = [];
     visit(program, null, (node) => {
@@ -196,7 +229,7 @@ export function addWidgetToEntry(source: string, options: { fileName: string; wi
     if (renderedTrees.length > 1) return { ok: false, reason: 'several-render-calls' };
 
     const style = styleOfSource(source);
-    const edits: TextEdit[] = [importEdit(source, program, 'RonzaWidget', '@ronza.ai/react', style)];
+    const edits: TextEdit[] = [importEdit(source, parsed, 'RonzaWidget', '@ronza.ai/react', style)];
 
     // Walk down through the wrappers to the root component.
     let wrapper: AstNode | null = null;
@@ -237,8 +270,9 @@ function isTheChildren(expression: AstNode | null): boolean {
  * layout. `{children}` (or `{props.children}`) must be rendered exactly once.
  */
 export function addChatToLayout(source: string, options: { fileName: string }): LayoutResult {
-    const program = parseProgram(source, options.fileName);
-    if (!program) return { ok: false, reason: 'not-readable-as-code' };
+    const parsed = parseSource(source, options.fileName);
+    if (!parsed) return { ok: false, reason: 'not-readable-as-code' };
+    const { program } = parsed;
 
     const renderedChildren: AstNode[] = [];
     visit(program, null, (node, parent) => {
@@ -252,7 +286,7 @@ export function addChatToLayout(source: string, options: { fileName: string }): 
     return {
         ok: true,
         text: applyEdits(source, [
-            importEdit(source, program, 'RonzaChat', './ronza-chat', style),
+            importEdit(source, parsed, 'RonzaChat', './ronza-chat', style),
             siblingAfter(source, renderedChildren[0], '<RonzaChat />', style),
         ]),
     };

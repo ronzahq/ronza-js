@@ -97,6 +97,17 @@ describe('the widget in a React entry file', () => {
         }
     });
 
+    it('never puts the import inside a comment that starts on the last import\'s line', () => {
+        const before = 'import { createRoot } from \'react-dom/client\';\nimport { App } from \'./App.tsx\'; /* the root\n   component of the app */\n\ncreateRoot(document.getElementById(\'root\')!).render(<App />);\n';
+        const after = entryAfter(before, 'main.tsx');
+        expect(after).toBe('import { createRoot } from \'react-dom/client\';\nimport { App } from \'./App.tsx\'; /* the root\n   component of the app */\nimport { RonzaWidget } from \'@ronza.ai/react\';\n\ncreateRoot(document.getElementById(\'root\')!).render(<><App /><RonzaWidget agentKey="pk_test123" /></>);\n');
+    });
+
+    it('keeps a line comment after the last import on that import\'s line', () => {
+        const before = 'import { createRoot } from \'react-dom/client\';\nimport { App } from \'./App.tsx\'; // the root component\n\ncreateRoot(document.getElementById(\'root\')!).render(<App />);\n';
+        expect(entryAfter(before, 'main.tsx')).toContain('import { App } from \'./App.tsx\'; // the root component\nimport { RonzaWidget } from \'@ronza.ai/react\';\n\n');
+    });
+
     it('does not apply when the file renders twice, renders nothing, or cannot be read as code', () => {
         expect(addWidgetToEntry(fixture('react/main-two-renders.tsx'), { fileName: 'main.tsx', widgetElement: WIDGET })).toEqual({ ok: false, reason: 'several-render-calls' });
         expect(addWidgetToEntry('import { start } from \'./start\';\nstart();\n', { fileName: 'main.tsx', widgetElement: WIDGET })).toEqual({ ok: false, reason: 'no-render-call' });
@@ -163,6 +174,18 @@ describe('the chat component in a Next.js root layout', () => {
     it('puts the import first in a layout that has none', () => {
         const before = 'export default function RootLayout({ children }) {\n    return <html><body>{children}</body></html>;\n}\n';
         expect(layoutAfter(before, 'layout.js')).toBe('import { RonzaChat } from \'./ronza-chat\';\n\nexport default function RootLayout({ children }) {\n    return <html><body>{children}<RonzaChat /></body></html>;\n}\n');
+    });
+
+    it('puts the import after a byte-order mark, a hashbang, the comments at the top and a directive, never before them', () => {
+        const layout = 'export default function RootLayout({ children }) {\n    return <html><body>{children}</body></html>;\n}\n';
+        const after = 'export default function RootLayout({ children }) {\n    return <html><body>{children}<RonzaChat /></body></html>;\n}\n';
+        const importLine = 'import { RonzaChat } from \'./ronza-chat\';\n\n';
+        expect(layoutAfter(`\uFEFF${layout}`, 'layout.js')).toBe(`\uFEFF${importLine}${after}`);
+        expect(layoutAfter(`#!/usr/bin/env node\n${layout}`, 'layout.js')).toBe(`#!/usr/bin/env node\n${importLine}${after}`);
+        const header = '/*\n * Copyright Acme Coffee.\n */\n// @ts-check\n\n';
+        expect(layoutAfter(`${header}${layout}`, 'layout.js')).toBe(`${header}${importLine}${after}`);
+        expect(layoutAfter(`'use strict'; /* kept\n   strict */\n${layout}`, 'layout.js')).toBe(`'use strict'; /* kept\n   strict */\n\nimport { RonzaChat } from './ronza-chat';\n${after}`);
+        expect(layoutAfter(`\uFEFFimport './globals.css';\n${layout}`, 'layout.js')).toBe(`\uFEFFimport './globals.css';\nimport { RonzaChat } from './ronza-chat';\n${after}`);
     });
 
     it('does not apply unless the children are rendered exactly once', () => {

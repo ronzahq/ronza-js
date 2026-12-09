@@ -10,7 +10,8 @@ import type { FileChange } from './rules.ts';
 export type FileWriter = (file: string, content: string | Buffer) => void;
 
 export type ApplyResult =
-    | { readonly ok: true }
+    /** `undo` puts every file back as it was and removes the new ones, for a run that is stopped right after; it returns the files it could not put back. */
+    | { readonly ok: true; undo(): string[] }
     /** `restored` is false only when putting a file back failed too; the problem then names the files. */
     | { readonly ok: false; readonly problem: string; readonly restored: boolean };
 
@@ -56,7 +57,7 @@ export function applyChanges(folder: string, changes: readonly FileChange[], wri
             return { ok: false, restored: true, problem: `Could not write ${change.path} (${message(error)}). Every file was put back as it was.` };
         }
     }
-    return { ok: true };
+    return { ok: true, undo: () => putBack(folder, touched, originals) };
 }
 
 /** Puts files back, the last one written first. Returns the ones that could not be put back. */

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 /** What the installer prints and asks. Questions are only asked when a terminal is attached. */
@@ -100,16 +100,49 @@ export function openInBrowser(address: string): Promise<boolean> {
     });
 }
 
-/** Runs the package manager in the project's folder, with its output in the person's terminal. Resolves with whether it succeeded. */
-export function runInFolder(command: string, args: readonly string[], folder: string): Promise<boolean> {
+/**
+ * One command line for the Windows shell. A word with white space or one of the shell's own signs in it (a path such
+ * as `C:\Program Files\nodejs\npm.cmd`) is put in double quotes, with the rule of Windows programs for a quote
+ * and for backslashes before a quote.
+ */
+export function windowsCommandLine(command: string, args: readonly string[]): string {
+    return [command, ...args].map((word) => {
+        if (word !== '' && !/[\s&|<>^()%!"]/.test(word)) return word;
+        return `"${word.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+    }).join(' ');
+}
+
+/**
+ * Runs the package manager in the project's folder, with its output in the person's terminal. Resolves with whether
+ * it succeeded. `onStarted` is handed a function that stops it, for a run that is interrupted.
+ */
+export function runInFolder(command: string, args: readonly string[], folder: string, onStarted?: (stop: () => void) => void): Promise<boolean> {
     return new Promise((resolve) => {
         try {
-            // On Windows the package managers are .cmd files, which only a shell can start. The arguments are the installer's own fixed words.
-            const child = spawn(command, [...args], { cwd: folder, stdio: 'inherit', shell: process.platform === 'win32' });
+            // On Windows the package managers are .cmd files, which only a shell can start. The shell is given one
+            // command line (the installer's own fixed words, quoted where needed), never a list for it to join.
+            const child = process.platform === 'win32'
+                ? spawn(windowsCommandLine(command, args), { cwd: folder, stdio: 'inherit', shell: true })
+                : spawn(command, [...args], { cwd: folder, stdio: 'inherit' });
+            onStarted?.(() => {
+                child.kill('SIGTERM');
+            });
             child.once('error', () => resolve(false));
             child.once('exit', (code) => resolve(code === 0));
         } catch {
             resolve(false);
         }
     });
+}
+
+/** What `yarn --version` prints in the project's folder, or null when yarn does not answer. Changes nothing. */
+export function yarnVersionIn(folder: string): string | null {
+    try {
+        const result = process.platform === 'win32'
+            ? spawnSync(windowsCommandLine('yarn', ['--version']), { cwd: folder, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, windowsHide: true, shell: true })
+            : spawnSync('yarn', ['--version'], { cwd: folder, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+        return result.status === 0 && typeof result.stdout === 'string' ? result.stdout.trim() : null;
+    } catch {
+        return null;
+    }
 }

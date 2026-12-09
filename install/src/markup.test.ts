@@ -57,6 +57,32 @@ describe('the line above the closing body tag', () => {
         expect(insertAboveClosingBody(fixture('html/no-closing-body.html'), TEST_LINE)).toEqual({ ok: false, reason: 'no-closing-body' });
     });
 
+    it('does not take a closing tag written inside a script for the page\'s own', () => {
+        const scripted = '<html>\n<body>\n<script>\ndocument.write("</body>");\n</script>\n<p>The page goes on in an include.</p>\n';
+        expect(insertAboveClosingBody(scripted, TEST_LINE)).toEqual({ ok: false, reason: 'no-closing-body' });
+        const withARealOne = `${scripted}</body>\n</html>\n`;
+        expect(inserted(withARealOne)).toBe(`${scripted}${TEST_LINE}\n</body>\n</html>\n`);
+    });
+
+    it('does not take a closing tag inside a comment, a style or a template for the page\'s own', () => {
+        expect(insertAboveClosingBody('<html>\n<body>\n<p>Hello</p>\n<!-- </body> was here once -->\n', TEST_LINE)).toEqual({ ok: false, reason: 'no-closing-body' });
+        const before = '<html>\n<body>\n<!--\n</body>\n-->\n<style>/* </body> */</style>\n<template><body></body></template>\n<p>Hello</p>\n</body>\n</html>\n';
+        expect(inserted(before)).toBe(before.replace('<p>Hello</p>\n</body>', `<p>Hello</p>\n${TEST_LINE}\n</body>`));
+    });
+
+    it('does not read the code at the top of an Astro file as markup', () => {
+        const before = '---\nconst closing = "</body>";\n---\n<html>\n    <body>\n        <slot />\n    </body>\n</html>\n';
+        expect(inserted(before)).toBe(before.replace('        <slot />\n    </body>', `        <slot />\n        ${TEST_LINE}\n    </body>`));
+    });
+
+    it('accepts white space, a comment and the closing html tag after the closing body tag, and nothing else', () => {
+        const ending = '</body>\n</html>  \n<!-- served by the static host -->\n\n';
+        expect(inserted(`<html>\n<body>\n<p>Hello</p>\n${ending}`)).toBe(`<html>\n<body>\n<p>Hello</p>\n${TEST_LINE}\n${ending}`);
+        expect(inserted('<body>\n<p>Hello</p>\n</body>')).toBe(`<body>\n<p>Hello</p>\n${TEST_LINE}\n</body>`);
+        expect(insertAboveClosingBody('<html>\n<body>\n<p>Hello</p>\n</body>\n<script src="/late.js"></script>\n</html>\n', TEST_LINE)).toEqual({ ok: false, reason: 'content-after-closing-body' });
+        expect(insertAboveClosingBody('<body>\n<p>One</p>\n</body>\n<p>Two</p>\n', TEST_LINE)).toEqual({ ok: false, reason: 'content-after-closing-body' });
+    });
+
     it('leaves out a page with two closing body tags', () => {
         expect(insertAboveClosingBody(fixture('html/two-bodies.html'), TEST_LINE)).toEqual({ ok: false, reason: 'several-closing-bodies' });
         expect(insertAboveClosingBody(fixture('astro/Layout-two-bodies.astro'), TEST_LINE)).toEqual({ ok: false, reason: 'several-closing-bodies' });

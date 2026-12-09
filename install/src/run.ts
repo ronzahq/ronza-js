@@ -8,7 +8,7 @@ import { INSTALLER_VERSION, type HttpClient } from './http.ts';
 import { readAgent, readSightings, startWatch } from './install-api.ts';
 import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer, type Channel } from './install-values.ts';
 import {
-    addPackageCommand, detectPackageManager, findExistingInstall, guideOfRule, LOCKFILE_NAMES, readProject, recognise, RULE_TITLES,
+    addPackageCommand, findExistingInstall, findPackageManager, foldersUpTo, guideOfRule, LOCKFILE_NAMES, readProject, recognise, RULE_TITLES, yarnMajorVersion,
     type GuideSlug, type RuleName,
 } from './project.ts';
 import { planRule, type FileChange, type RulePlan } from './rules.ts';
@@ -39,15 +39,24 @@ export interface RunEnvironment {
     readonly readGitState: (folder: string) => GitState;
     /** Resolves with false when no browser could be opened. */
     readonly openBrowser: (address: string) => Promise<boolean>;
-    /** Runs the package manager in the project's folder. Resolves with whether it succeeded. */
-    readonly runPackageManager: (command: string, args: readonly string[], folder: string) => Promise<boolean>;
+    /**
+     * Runs the package manager in the project's folder. Resolves with whether it succeeded. `onStarted` is handed
+     * a function that stops it, for a run that is interrupted.
+     */
+    readonly runPackageManager: (command: string, args: readonly string[], folder: string, onStarted: (stop: () => void) => void) => Promise<boolean>;
+    /** What `yarn --version` prints in the project's folder, or null. Asked only when the project's files do not say. */
+    readonly askYarnVersion?: (folder: string) => string | null;
     readonly writeFile?: FileWriter;
-    /** Told how to revoke the token while one exists, and null once it is revoked: for Ctrl+C. */
-    readonly onToken?: (revoke: (() => Promise<void>) | null) => void;
+    /**
+     * Handed what to do when a signal arrives (Ctrl+C, a closed terminal), from the sign-in to the end of the run,
+     * and null afterwards. The function stops a change that is under way, puts every file back, revokes the token,
+     * and resolves when all of that is done. Calling it again waits for the same work.
+     */
+    readonly onInterruptible?: (interrupt: (() => Promise<void>) | null) => void;
 }
 
-/** 0: installed, or already installed. 1: an error or a refusal. 2: the project was not recognised. */
-export const EXIT_CODE = { done: 0, failed: 1, notRecognised: 2 } as const;
+/** 0: installed, or already installed. 1: an error or a refusal. 2: the project was not recognised. 130: stopped by a signal. */
+export const EXIT_CODE = { done: 0, failed: 1, notRecognised: 2, interrupted: 130 } as const;
 
 const DEFAULT_API_URL = 'https://api.ronza.ai';
 const DEFAULT_SITE_URL = 'https://ronza.ai';
@@ -70,12 +79,32 @@ const REFUSAL_SENTENCES: Readonly<Record<string, string>> = {
 interface Settings {
     readonly apiUrl: string;
     readonly siteUrl: string;
+    /**
+     * True when the run talks to the real API (RONZA_API_URL is not set). The script address written into the
+     * project must then be on cdn.ronza.ai and the approval page on app.ronza.ai, whatever the server answers.
+     */
+    readonly pinned: boolean;
+}
+
+/** What a signal does to the run, shared between the sign-in (which owns the token) and the change (which owns the files). */
+interface Interruption {
+    requested: boolean;
+    /** Set while a change is being made: stops the package manager and puts every file back. */
+    rollback: (() => Promise<void>) | null;
+    /** The clean-up a signal started, once one has. */
+    done: Promise<void> | null;
 }
 
 interface Context extends Settings {
     readonly environment: RunEnvironment;
     readonly folder: string;
+    readonly interruption: Interruption;
     print(text?: string): void;
+}
+
+/** Text of the project's own (a path, a line of git's), made safe to print like anything else that is not ours. */
+function shown(text: string): string {
+    return printable(text, 500);
 }
 
 function baseAddress(value: string | undefined, fallback: string): string | null {
@@ -133,7 +162,7 @@ async function gitAllowsTheRun(context: Context, git: GitState): Promise<boolean
     if (options.ignoreGitChanges || git.kind === 'clean') return true;
     if (git.kind === 'changes') {
         context.print('This project has uncommitted changes:');
-        for (const entry of git.entries.slice(0, MOST_GIT_ENTRIES_SHOWN)) context.print(`  ${entry}`);
+        for (const entry of git.entries.slice(0, MOST_GIT_ENTRIES_SHOWN)) context.print(`  ${shown(entry)}`);
         if (git.entries.length > MOST_GIT_ENTRIES_SHOWN) context.print(`  and ${git.entries.length - MOST_GIT_ENTRIES_SHOWN} more`);
         context.print('The installer\'s change is easier to read and to undo when it is the only one.');
     } else {
@@ -165,8 +194,13 @@ function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' 
     context.print('The change (the key is written as pk_… until you sign in):');
     context.print('');
     for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
-    for (const file of plan.leftOut) context.print(`Left as it is: ${file.path} (${file.why}).`);
-    if (packageCommand !== null) context.print(`It also adds the package ${plan.packageName} (${packageCommand}).`);
+    for (const file of plan.leftOut) context.print(`Left as it is: ${shown(file.path)} (${shown(file.why)}).`);
+    if (packageCommand !== null) {
+        // The exact command, before the yes. Its switch keeps every install script from running.
+        context.print(`It also adds the package ${plan.packageName}, by running this command in the project's folder (no install scripts are run):`);
+        context.print(`  ${packageCommand}`);
+        context.print('');
+    }
 }
 
 /** Step 5, second half: which of the two shapes goes on this website. Null when none can. */
@@ -205,12 +239,15 @@ type WaitOutcome = 'seen' | 'refused' | 'not-seen' | 'failed';
  * Step 7: watches for up to 10 minutes for the agent to start, or to be refused, on a website.
  *
  * The server reports every website the agent loads on, and an agent that is already live keeps loading for its
- * visitors. So a load only confirms this install when it comes from a website where the agent was not loading
- * before the watch began, or from a developer's own machine. Any other load is named once, and the wait goes on.
+ * visitors. So what a load proves depends on where it comes from:
+ *   - an address the agent had never loaded on before the watch began: this install. "The agent is installed."
+ *   - a developer's own machine where it had loaded before: very likely this project, but an older install on the
+ *     same address would look the same, so the sentence says exactly that, and the wait ends;
+ *   - any other address where it had loaded before: its visitors. Named once, and the wait goes on.
  */
 async function waitForTheAgent(context: Context, accessToken: string): Promise<WaitOutcome> {
     const { http, clock } = context.environment;
-    const watch = await startWatch(http, context.apiUrl, accessToken);
+    const watch = await startWatch(http, clock, context.apiUrl, accessToken);
     if (!watch.ok) {
         context.print(`Could not watch for the agent: ${watch.problem}`);
         return 'failed';
@@ -222,15 +259,16 @@ async function waitForTheAgent(context: Context, accessToken: string): Promise<W
     context.print('Start your website and open a page.');
     context.print(`Waiting up to ${minutes} minutes for the agent to load there. Ctrl+C stops the wait and keeps the change.`);
 
-    function confirmsThisInstall(origin: string): boolean {
-        return isDeveloperMachineAddress(origin) || !alreadySeenOn.some((address) => sameAddress(address, origin));
+    function hadLoadedBefore(origin: string): boolean {
+        return alreadySeenOn.some((address) => sameAddress(address, origin));
     }
 
     const deadline = clock.now() + waitSeconds * 1000;
     const alreadyLoadingOn: string[] = [];
     let failuresInARow = 0;
     while (clock.now() < deadline) {
-        const sightings = await readSightings(http, context.apiUrl, accessToken);
+        if (context.interruption.requested) return 'failed';
+        const sightings = await readSightings(http, clock, context.apiUrl, accessToken);
         if (!sightings.ok) {
             failuresInARow += 1;
             if (sightings.unauthorized || failuresInARow >= 3) {
@@ -240,9 +278,14 @@ async function waitForTheAgent(context: Context, accessToken: string): Promise<W
         } else {
             failuresInARow = 0;
             const seen = sightings.value.filter((sighting) => sighting.kind === 'seen');
-            const confirming = seen.find((sighting) => confirmsThisInstall(sighting.origin));
-            if (confirming) {
-                context.print(`Seen on ${printable(confirming.origin)}. The agent is installed.`);
+            const fresh = seen.find((sighting) => !hadLoadedBefore(sighting.origin));
+            if (fresh) {
+                context.print(`Seen on ${printable(fresh.origin)}. The agent is installed.`);
+                return 'seen';
+            }
+            const onThisMachine = seen.find((sighting) => isDeveloperMachineAddress(sighting.origin));
+            if (onThisMachine) {
+                context.print(`Seen on ${printable(onThisMachine.origin)}, where the agent has loaded before. If that is this project, the agent is installed.`);
                 return 'seen';
             }
             for (const sighting of seen) {
@@ -281,9 +324,9 @@ async function signedIn(context: Context, work: (accessToken: string) => Promise
     const { environment } = context;
     const { terminal, http, env } = environment;
 
-    const started = await requestDeviceAuthorization(http, context.apiUrl);
+    const started = await requestDeviceAuthorization(http, context.apiUrl, { pinned: context.pinned });
     if (!started.ok) {
-        context.print(started.problem);
+        context.print(`${started.problem} Nothing was changed.`);
         return EXIT_CODE.failed;
     }
     const { authorization } = started;
@@ -318,20 +361,31 @@ async function signedIn(context: Context, work: (accessToken: string) => Promise
         return EXIT_CODE.failed;
     }
 
-    // From here on a token exists. It is revoked on every way out: the end of the work, an error in it, or Ctrl+C.
+    // From here on a token exists. It is revoked on every way out: the end of the work, an error in it, or a signal.
     const { accessToken } = token;
-    let revoked = false;
-    async function revoke(): Promise<void> {
-        if (revoked) return;
-        revoked = true;
-        await revokeToken(http, context.apiUrl, accessToken);
+    const { interruption } = context;
+    let revoking: Promise<void> | null = null;
+    function revoke(): Promise<void> {
+        revoking ??= revokeToken(http, context.apiUrl, accessToken);
+        return revoking;
     }
-    environment.onToken?.(revoke);
+    environment.onInterruptible?.(() => {
+        // A second signal finds the clean-up of the first under way and waits for the same work: nothing is skipped.
+        interruption.requested = true;
+        interruption.done ??= (async () => {
+            try {
+                await interruption.rollback?.();
+            } finally {
+                await revoke();
+            }
+        })();
+        return interruption.done;
+    });
     try {
         return await work(accessToken);
     } finally {
         await revoke();
-        environment.onToken?.(null);
+        environment.onInterruptible?.(null);
     }
 }
 
@@ -339,7 +393,7 @@ function whatIsLeft(context: Context, changedFiles: readonly string[], rule: Rul
     context.print('');
     if (changedFiles.length > 0) {
         context.print('Files changed:');
-        for (const file of changedFiles) context.print(`  ${file}`);
+        for (const file of changedFiles) context.print(`  ${shown(file)}`);
         context.print('What is left for you:');
         if (packageCommandNotRun !== null) context.print(`  - Add the package: ${packageCommandNotRun}`);
         context.print('  - Commit the change. The installer never commits, pushes or deploys.');
@@ -365,7 +419,9 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         return EXIT_CODE.failed;
     }
     const folder = path.resolve(environment.currentFolder, options.dir ?? '.');
-    const context: Context = { environment, folder, apiUrl, siteUrl, print };
+    // The real API unless the person named another: only then may the server's answers name other hosts.
+    const pinned = (environment.env.RONZA_API_URL ?? '').trim() === '';
+    const context: Context = { environment, folder, apiUrl, siteUrl, pinned, interruption: { requested: false, rollback: null, done: null }, print };
 
     // 1. Look at the project.
     print(`Ronza installer ${INSTALLER_VERSION}`);
@@ -384,8 +440,8 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     // 3. What is it built with? Is the agent there already?
     const installedIn = findExistingInstall(folder);
     if (installedIn.length > 0) {
-        const shown = installedIn.slice(0, 5).join(', ') + (installedIn.length > 5 ? ` and ${installedIn.length - 5} more` : '');
-        print(`The agent is already installed in this project (${shown}). Nothing was changed.`);
+        const where = installedIn.slice(0, 5).map(shown).join(', ') + (installedIn.length > 5 ? ` and ${installedIn.length - 5} more` : '');
+        print(`The agent is already installed in this project (${where}). Nothing was changed.`);
         if (!options.wait || options.dryRun) return EXIT_CODE.done;
         return signedIn(context, async (accessToken) => {
             const outcome = await waitForTheAgent(context, accessToken);
@@ -409,7 +465,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     let plan = planRule(rule, folder, previewValues);
     if (plan.kind === 'choose') {
         print(plan.what);
-        plan.candidates.forEach((candidate, index) => print(`  ${index + 1}. ${candidate}`));
+        plan.candidates.forEach((candidate, index) => print(`  ${index + 1}. ${shown(candidate)}`));
         if (!terminal.interactive) {
             print('The installer cannot tell which one is right, and there is no terminal to ask in. Nothing was changed. Run the command in a terminal to choose.');
             return EXIT_CODE.failed;
@@ -419,11 +475,16 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     }
     if (plan.kind !== 'changes') {
         const why = plan.kind === 'does-not-apply' ? plan.why : plan.what;
-        return notRecognised(context, `This looks like ${RULE_TITLES[rule]}, but the installer found no exact place for the change. ${why}`, guideOfRule(rule) ?? 'coding-assistant');
+        return notRecognised(context, `This looks like ${RULE_TITLES[rule]}, but the installer found no exact place for the change. ${shown(why)}`, guideOfRule(rule) ?? 'coding-assistant');
     }
 
     // 4. Show the change and ask.
-    const packageCommand = plan.packageName === null ? null : addPackageCommand(detectPackageManager(folder, repositoryRoot), plan.packageName);
+    const packageManager = findPackageManager(folder, repositoryRoot);
+    let packageCommand: { command: string; args: string[] } | null = null;
+    if (plan.packageName !== null) {
+        const yarnMajor = packageManager.manager === 'yarn' ? yarnMajorVersion(folder, repositoryRoot, () => environment.askYarnVersion?.(folder) ?? null) : 1;
+        packageCommand = addPackageCommand(packageManager.manager, plan.packageName, yarnMajor);
+    }
     const packageCommandText = packageCommand === null ? null : `${packageCommand.command} ${packageCommand.args.join(' ')}`;
     showChange(context, plan, packageCommandText);
     if (options.dryRun) {
@@ -443,7 +504,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
 
     // 5 to 8.
     return signedIn(context, async (accessToken) => {
-        const agent = await readAgent(environment.http, apiUrl, accessToken);
+        const agent = await readAgent(environment.http, environment.clock, apiUrl, accessToken);
         if (!agent.ok) {
             print(`${agent.problem} Nothing was changed.`);
             return EXIT_CODE.failed;
@@ -454,11 +515,12 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
             print('Nothing was changed.');
             return EXIT_CODE.failed;
         }
-        const values = installValuesFromAgent(agent.value, channel);
+        const values = installValuesFromAgent(agent.value, channel, { pinned });
         if (!values.ok) {
             print(`${values.problem} Nothing was changed.`);
             return EXIT_CODE.failed;
         }
+        if (!pinned) print(`RONZA_API_URL is set: the script address written into this project is ${values.values.scriptAddress}`);
         if (channel !== previewValues.channel) {
             print(`${channel === 'center' ? 'Center stage' : 'The chat bubble'} it is: the line ${channel === 'center' ? 'ends in /center.js' : 'has no /center in it'}${plan.packageName === null ? '' : `, and the component ${channel === 'center' ? 'gets channel="center"' : 'gets no channel'}`}.`);
         }
@@ -468,24 +530,67 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
             return EXIT_CODE.failed;
         }
 
-        // 6. The package first (nothing of the source has changed if it fails), then the files.
-        let manifestSnapshot: FileSnapshot | null = null;
+        // 6. The package first (nothing of the source has changed if it fails), then the files. From the first
+        // change to the last, a signal undoes all of it: the package manager is stopped and every file is put back.
+        const { interruption } = context;
+        const change: { manifests: FileSnapshot | null; stopPackageManager: (() => void) | null; packageManagerEnded: Promise<void> | null; undoFiles: (() => string[]) | null } = {
+            manifests: null, stopPackageManager: null, packageManagerEnded: null, undoFiles: null,
+        };
+        interruption.rollback = async () => {
+            if (change.packageManagerEnded !== null) {
+                change.stopPackageManager?.();
+                // Its files are put back only once it has ended, or it could write them again afterwards. A package
+                // manager that does not end within five seconds is not waited for.
+                let giveUp: ReturnType<typeof setTimeout> | undefined;
+                await Promise.race([change.packageManagerEnded, new Promise<void>((resolve) => {
+                    giveUp = setTimeout(resolve, 5000);
+                })]);
+                clearTimeout(giveUp);
+            }
+            const notPutBack = change.undoFiles?.() ?? [];
+            change.manifests?.restore();
+            print(notPutBack.length === 0 ? 'Stopped. Every file was put back as it was.' : `Stopped. Could not put back: ${notPutBack.map(shown).join(', ')}.`);
+        };
+        async function stoppedByASignal(): Promise<number> {
+            await interruption.done;
+            return EXIT_CODE.interrupted;
+        }
+
         let packageCommandNotRun: string | null = null;
         if (packageCommand !== null && packageCommandText !== null) {
             if (options.packageInstall) {
-                const folders = repositoryRoot !== null && path.resolve(repositoryRoot) !== folder ? [folder, repositoryRoot] : [folder];
-                manifestSnapshot = snapshotFiles(folders.flatMap((manifestFolder) => ['package.json', ...LOCKFILE_NAMES].map((name) => path.join(manifestFolder, name))));
+                // package.json and the lockfiles, in every folder the package manager may write to: from the project
+                // up to the top of the repository, or up to the folder that holds the lockfile if that is higher.
+                const tops = [repositoryRoot, packageManager.lockfileFolder]
+                    .flatMap((top) => (top === null ? [] : [path.resolve(top)]))
+                    .filter((top) => folder === top || folder.startsWith(top + path.sep))
+                    .sort((first, second) => first.length - second.length);
+                const manifestFolders = foldersUpTo(folder, tops[0] ?? null);
+                change.manifests = snapshotFiles(manifestFolders.flatMap((manifestFolder) => ['package.json', ...LOCKFILE_NAMES].map((name) => path.join(manifestFolder, name))));
                 print(`Adding the package: ${packageCommandText}`);
                 // A package manager that cannot even be started is a failure like one that exits with an error.
                 let added = false;
                 let why = '';
+                // Known to the signal's clean-up from before it starts, so that it is waited for whenever the signal comes.
+                let markEnded: () => void = () => undefined;
+                change.packageManagerEnded = new Promise<void>((resolve) => {
+                    markEnded = resolve;
+                });
                 try {
-                    added = await environment.runPackageManager(packageCommand.command, packageCommand.args, folder);
+                    added = await environment.runPackageManager(packageCommand.command, packageCommand.args, folder, (stop) => {
+                        change.stopPackageManager = stop;
+                    });
                 } catch (error) {
                     why = ` (${error instanceof Error ? error.message : String(error)})`;
+                } finally {
+                    markEnded();
                 }
+                if (interruption.requested) return stoppedByASignal();
+                change.packageManagerEnded = null;
+                change.stopPackageManager = null;
                 if (!added) {
-                    manifestSnapshot.restore();
+                    change.manifests.restore();
+                    interruption.rollback = null;
                     print(`The package was not added: "${packageCommandText}" failed${why}. Nothing was changed. Run it yourself to see why, or run the installer with --no-package-install.`);
                     return EXIT_CODE.failed;
                 }
@@ -496,12 +601,22 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         }
         const applied = applyChanges(folder, finalPlan.changes, environment.writeFile);
         if (!applied.ok) {
-            manifestSnapshot?.restore();
-            print(applied.problem);
+            change.manifests?.restore();
+            interruption.rollback = null;
+            print(shown(applied.problem));
             return EXIT_CODE.failed;
         }
-        const changedFiles = finalPlan.changes.map((change: FileChange) => change.path);
-        print(`The agent is in ${changedFiles.join(', ')}.`);
+        change.undoFiles = applied.undo;
+        // The files are written in one go, and a signal that arrived meanwhile is only handled when the writing lets
+        // go. So let go once here: such a signal still finds the change unfinished, and undoes it.
+        await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+        });
+        if (interruption.requested) return stoppedByASignal();
+        // The change is made. From here a signal ends the run and keeps it.
+        interruption.rollback = null;
+        const changedFiles = finalPlan.changes.map((written: FileChange) => written.path);
+        print(`The agent is in ${changedFiles.map(shown).join(', ')}.`);
 
         // 7. Wait and confirm.
         const outcome: WaitOutcome | null = options.wait ? await waitForTheAgent(context, accessToken) : null;

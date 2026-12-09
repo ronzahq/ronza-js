@@ -37,7 +37,12 @@ export type InstallValuesResult =
     | { readonly ok: true; readonly values: InstallValues }
     | { readonly ok: false; readonly problem: string };
 
-export function installValuesFromAgent(answer: AgentAnswer, channel: Channel): InstallValuesResult {
+/**
+ * `pinned`: the run talks to the real API, so the line must be on cdn.ronza.ai exactly. What is written here is a
+ * script address in someone's website: with the real service it is never taken from anywhere else. Only a run whose
+ * API address was set by the person (a local setup) may write another host.
+ */
+export function installValuesFromAgent(answer: AgentAnswer, channel: Channel, options: { pinned: boolean } = { pinned: false }): InstallValuesResult {
     const publicKey = answer?.agent?.publicKey;
     const line = answer?.channels?.[channel]?.line;
     if (typeof publicKey !== 'string' || !PUBLIC_KEY.test(publicKey)) return { ok: false, problem: 'Ronza answered with a public key this version of the installer does not understand.' };
@@ -46,6 +51,9 @@ export function installValuesFromAgent(answer: AgentAnswer, channel: Channel): I
     const [, scriptAddress, origin, keyInTheLine, center] = match;
     if (keyInTheLine !== publicKey || (center !== undefined) !== (channel === 'center')) {
         return { ok: false, problem: 'Ronza answered with an install line that does not match the agent.' };
+    }
+    if (options.pinned && origin !== DEFAULT_SCRIPT_ORIGIN) {
+        return { ok: false, problem: `Ronza answered with an install line that is not on ${DEFAULT_SCRIPT_ORIGIN}.` };
     }
     return { ok: true, values: { publicKey, line, scriptAddress, scriptOrigin: origin === DEFAULT_SCRIPT_ORIGIN ? null : origin, channel } };
 }

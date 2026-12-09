@@ -58,6 +58,12 @@ export function snapshotOfFolder(folder: string): Record<string, string> {
     return files;
 }
 
+/** The file `npx @ronza.ai/install` starts: the small launcher, which loads the program. */
 export function builtCliFile(): string {
+    return path.join(packageRoot, 'dist', 'ronza-install.cjs');
+}
+
+/** The program itself: one bundled file. */
+export function builtBundleFile(): string {
     return path.join(packageRoot, 'dist', 'cli.js');
 }

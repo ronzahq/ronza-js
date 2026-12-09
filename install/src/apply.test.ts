@@ -18,7 +18,7 @@ function changesForNext(): FileChange[] {
 describe('writing the change', () => {
     it('writes every file', () => {
         const folder = copyOfTestProject('nextjs');
-        expect(applyChanges(folder, changesForNext())).toEqual({ ok: true });
+        expect(applyChanges(folder, changesForNext())).toMatchObject({ ok: true });
         expect(readFileSync(path.join(folder, 'app/layout.tsx'), 'utf8')).toBe('changed layout\n');
         expect(readFileSync(path.join(folder, 'app/ronza-chat.tsx'), 'utf8')).toBe('new file\n');
         expect(readFileSync(path.join(folder, 'app/page.tsx'), 'utf8')).toBe('changed page\n');
@@ -56,6 +56,18 @@ describe('writing the change', () => {
         expect(applyChanges(folder, changesForNext())).toMatchObject({ ok: false, restored: true });
         expect(readFileSync(path.join(folder, 'app/ronza-chat.tsx'), 'utf8')).toBe('someone else\'s\n');
         expect(readFileSync(path.join(folder, 'app/layout.tsx'), 'utf8')).toBe(testProjectFile('nextjs', 'app/layout.tsx'));
+    });
+});
+
+describe('undoing a change that was written', () => {
+    it('puts every file back and removes the new file', () => {
+        const folder = copyOfTestProject('nextjs');
+        const before = snapshotOfFolder(folder);
+        const result = applyChanges(folder, changesForNext());
+        if (!result.ok) throw new Error(result.problem);
+        expect(snapshotOfFolder(folder)).not.toEqual(before);
+        expect(result.undo()).toEqual([]);
+        expect(snapshotOfFolder(folder)).toEqual(before);
     });
 });
 

@@ -2,16 +2,18 @@ import { HELP_TEXT, parseArguments } from './arguments.ts';
 import { readGitState } from './git.ts';
 import { INSTALLER_VERSION, requestOverHttp } from './http.ts';
 import { EXIT_CODE, runInstaller } from './run.ts';
-import { openInBrowser, processTerminal, runInFolder } from './terminal.ts';
+import { openInBrowser, processTerminal, runInFolder, yarnVersionIn } from './terminal.ts';
 
 /**
  * The command: `npx @ronza.ai/install`. Reads the command line, connects the run to the real terminal, network,
  * git and package manager, and ends with the run's exit code.
  */
 
-/** Ctrl+C: 128 plus the signal's number, as shells expect. */
-const EXIT_CODE_INTERRUPTED = 130;
-const EXIT_CODE_TERMINATED = 143;
+/** A run ended by a signal: 128 plus the signal's number, as shells expect. */
+const EXIT_CODE_OF_SIGNAL = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
+
+/** A clean-up that does not end (a server that never answers the revoke) is not waited for longer than this. */
+const LONGEST_CLEAN_UP_MILLISECONDS = 15_000;
 
 function sleep(milliseconds: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -39,24 +41,28 @@ async function main(): Promise<number> {
         return EXIT_CODE.failed;
     }
 
-    // A token exists only between the sign-in and the end of the run. If the run is stopped in between, the token is
-    // revoked before the process ends.
-    let revokeToken: (() => Promise<void>) | null = null;
-    function stopWith(exitCode: number): void {
-        const end = () => process.exit(exitCode);
-        if (revokeToken === null) {
+    // Ctrl+C, a closed terminal, or a kill. The run says what there is to undo (run.ts): a package manager to stop,
+    // files to put back, a token to revoke. That is done first, whole, and then the process ends. A second signal
+    // while it is being done changes nothing: the clean-up is neither skipped nor started twice.
+    let interrupt: (() => Promise<void>) | null = null;
+    let stopping = false;
+    function stopOn(signal: keyof typeof EXIT_CODE_OF_SIGNAL): void {
+        if (stopping) return;
+        stopping = true;
+        const end = () => process.exit(EXIT_CODE_OF_SIGNAL[signal]);
+        if (interrupt === null) {
             end();
             return;
         }
-        // Do not hang on a server that does not answer: the token ends by itself within the hour.
-        setTimeout(end, 5000).unref();
-        revokeToken().then(end, end);
+        setTimeout(end, LONGEST_CLEAN_UP_MILLISECONDS).unref();
+        interrupt().then(end, end);
     }
     process.on('SIGINT', () => {
         process.stdout.write('\n');
-        stopWith(EXIT_CODE_INTERRUPTED);
+        stopOn('SIGINT');
     });
-    process.on('SIGTERM', () => stopWith(EXIT_CODE_TERMINATED));
+    process.on('SIGTERM', () => stopOn('SIGTERM'));
+    process.on('SIGHUP', () => stopOn('SIGHUP'));
 
     return runInstaller({
         options: parsed.options,
@@ -68,8 +74,9 @@ async function main(): Promise<number> {
         readGitState,
         openBrowser: openInBrowser,
         runPackageManager: runInFolder,
-        onToken(revoke) {
-            revokeToken = revoke;
+        askYarnVersion: yarnVersionIn,
+        onInterruptible(registered) {
+            interrupt = registered;
         },
     });
 }

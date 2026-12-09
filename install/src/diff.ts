@@ -1,3 +1,5 @@
+import { printable, withoutControlCharacters } from './terminal.ts';
+
 /**
  * A unified diff of one file, for showing a change before it is made. Small on purpose: the installer's changes are
  * a few added lines, so the lines the two versions share at the start and at the end are set aside first and only
@@ -81,7 +83,10 @@ export function unifiedDiff(filePath: string, before: string | null, after: stri
         else parts.push({ from, to });
     }
 
-    const output = [before === null ? '--- /dev/null' : `--- a/${filePath}`, `+++ b/${filePath}`];
+    // The diff is for a person's terminal, and the text is the project's own, which may come from anywhere (a cloned
+    // repository): control characters are left out, so nothing in a file or its name can repaint the terminal.
+    const shownPath = printable(filePath, 500);
+    const output = [before === null ? '--- /dev/null' : `--- a/${shownPath}`, `+++ b/${shownPath}`];
     let beforeLine = 1;
     let afterLine = 1;
     let cursor = 0;
@@ -94,7 +99,7 @@ export function unifiedDiff(filePath: string, before: string | null, after: stri
         const beforeCount = partOperations.filter((operation) => operation.kind !== '+').length;
         const afterCount = partOperations.filter((operation) => operation.kind !== '-').length;
         output.push(`@@ -${beforeCount === 0 ? beforeLine - 1 : beforeLine},${beforeCount} +${afterCount === 0 ? afterLine - 1 : afterLine},${afterCount} @@`);
-        for (const operation of partOperations) output.push(operation.kind + operation.text);
+        for (const operation of partOperations) output.push(operation.kind + withoutControlCharacters(operation.text, '\t'));
     }
     return `${output.join('\n')}\n`;
 }

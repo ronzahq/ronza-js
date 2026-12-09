@@ -6,8 +6,11 @@ import path from 'node:path';
  * and never sends a file or a file name anywhere.
  */
 
-/** Folders that hold other people's code or build output, never the project's own source. Hidden folders are skipped too. */
-const SKIPPED_FOLDERS = new Set(['node_modules', 'dist', 'build', 'out', 'coverage']);
+/**
+ * Folders that hold other people's code or build output, never the project's own source. Hidden folders are skipped
+ * too (`.next`, `.output`, `.vercel`, `.netlify`, `.cache` and the like).
+ */
+const SKIPPED_FOLDERS = new Set(['node_modules', 'dist', 'build', 'out', 'coverage', '_site', 'storybook-static']);
 
 const LARGEST_FILE_READ = 2 * 1024 * 1024;
 
@@ -53,6 +56,13 @@ export interface ListOptions {
     readonly keep: (fileName: string) => boolean;
     /** Stop looking after this many files. */
     readonly atMost: number;
+    /** More folder names to stay out of, for this listing. */
+    readonly alsoSkip?: ReadonlySet<string>;
+}
+
+/** JSON as an editor saved it: a byte-order mark at the start is not part of it. Throws when the rest is not JSON. */
+export function parseJson(text: string): unknown {
+    return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 }
 
 /** The project's own files under `start`, as project paths, sorted. Skips node_modules, build output and hidden folders. */
@@ -70,7 +80,7 @@ export function listFiles(folder: string, start: string, options: ListOptions): 
             if (entry.name.startsWith('.')) continue;
             const full = path.join(current, entry.name);
             if (entry.isDirectory()) {
-                if (depthLeft > 0 && !SKIPPED_FOLDERS.has(entry.name)) walk(full, depthLeft - 1);
+                if (depthLeft > 0 && !SKIPPED_FOLDERS.has(entry.name) && !options.alsoSkip?.has(entry.name)) walk(full, depthLeft - 1);
             } else if (entry.isFile() && options.keep(entry.name)) {
                 found.push(projectPath(folder, full));
             }
