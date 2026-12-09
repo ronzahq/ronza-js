@@ -1,0 +1,5 @@
+---
+const { post } = Astro.props;
+---
+
+<a class="card" href={post.url}>{post.frontmatter.title}</a>

@@ -37,6 +37,13 @@ export function copyOfTestProject(project: string): string {
     return folder;
 }
 
+/** A copy of one folder of fixtures (a whole made-up project) in a new temporary folder. */
+export function copyOfFixtureFolder(name: string): string {
+    const folder = emptyTemporaryFolder();
+    cpSync(path.join(packageRoot, 'fixtures', name), folder, { recursive: true });
+    return folder;
+}
+
 export function removeTemporaryFolders(): void {
     for (const folder of temporaryFolders.splice(0)) {
         // Only folders this file made, under the system's temporary folder.

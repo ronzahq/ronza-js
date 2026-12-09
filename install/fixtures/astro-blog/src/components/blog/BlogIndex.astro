@@ -1,0 +1,24 @@
+---
+import PostCard from './PostCard.astro';
+const { posts, page } = Astro.props;
+---
+
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>Acme Coffee Journal{page > 1 ? `, page ${page}` : ''}</title>
+    </head>
+    <body class="index">
+        <h1>Acme Coffee Journal</h1>
+        <ul>
+            {posts.map((post) => <li><PostCard post={post} /></li>)}
+        </ul>
+    </body>
+</html>
+
+<style>
+    .index ul {
+        list-style: none;
+        padding: 0;
+    }
+</style>

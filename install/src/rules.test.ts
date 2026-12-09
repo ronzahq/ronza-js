@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer } from './install-values.ts';
 import { planRule, type FileChange, type RulePlan } from './rules.ts';
-import { copyOfTestProject, emptyTemporaryFolder, fixture, removeTemporaryFolders, testProjectFile, TEST_CENTER_LINE, TEST_KEY, TEST_LINE } from './test-support.ts';
+import { copyOfFixtureFolder, copyOfTestProject, emptyTemporaryFolder, fixture, removeTemporaryFolders, snapshotOfFolder, testProjectFile, TEST_CENTER_LINE, TEST_KEY, TEST_LINE } from './test-support.ts';
 
 afterAll(removeTemporaryFolders);
 
@@ -111,6 +111,12 @@ describe('plain HTML', () => {
                 { path: 'two.html', why: 'it has more than one closing body tag' },
             ],
         });
+    });
+
+    it('does not name a piece of a page that has no body tag at all: it is not a page', () => {
+        const folder = copyOfTestProject('html');
+        write(folder, 'header.html', '<header>\n    <a href="index.html">Acme Coffee</a>\n</header>\n');
+        expect(planRule('html', folder, values())).toMatchObject({ kind: 'changes', leftOut: [] });
     });
 
     it('inside a git repository, leaves the pages that git ignores alone: they are made by a build', () => {
@@ -245,14 +251,21 @@ describe('Next.js with an app folder', () => {
 describe('Astro', () => {
     const ASTRO_LINE = `<script is:inline async src="https://cdn.ronza.ai/w/${TEST_KEY}.js"></script>`;
 
-    it('puts the line, marked is:inline, above the closing body tag of each layout that has one', () => {
+    it('puts the line, marked is:inline, above the closing body tag of each file that is a document', () => {
         const plan = planRule('astro', copyOfTestProject('astro'), values());
         expect(plan).toMatchObject({ kind: 'changes', packageName: null, leftOut: [] });
-        expect(changesOf(plan)).toEqual([{
-            path: 'src/layouts/Layout.astro',
-            before: testProjectFile('astro', 'src/layouts/Layout.astro'),
-            after: testProjectFile('astro', 'src/layouts/Layout.astro').replace('        <slot />\n    </body>', `        <slot />\n        ${ASTRO_LINE}\n    </body>`),
-        }]);
+        expect(changesOf(plan)).toEqual([
+            {
+                path: 'src/components/Landing.astro',
+                before: testProjectFile('astro', 'src/components/Landing.astro'),
+                after: testProjectFile('astro', 'src/components/Landing.astro').replace('        </main>\n    </body>', `        </main>\n        ${ASTRO_LINE}\n    </body>`),
+            },
+            {
+                path: 'src/layouts/Layout.astro',
+                before: testProjectFile('astro', 'src/layouts/Layout.astro'),
+                after: testProjectFile('astro', 'src/layouts/Layout.astro').replace('        <slot />\n    </body>', `        <slot />\n        ${ASTRO_LINE}\n    </body>`),
+            },
+        ]);
     });
 
     it('leaves out and names a layout with two bodies, and skips layouts that have no body tag', () => {
@@ -260,8 +273,46 @@ describe('Astro', () => {
         write(folder, 'src/layouts/Themed.astro', fixture('astro/Layout-two-bodies.astro'));
         write(folder, 'src/layouts/Post.astro', '---\nimport Layout from \'./Layout.astro\';\n---\n<Layout title="Post"><slot /></Layout>\n');
         const plan = planRule('astro', folder, values());
-        expect(changesOf(plan).map((change) => change.path)).toEqual(['src/layouts/Layout.astro']);
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['src/components/Landing.astro', 'src/layouts/Layout.astro']);
         expect(plan).toMatchObject({ leftOut: [{ path: 'src/layouts/Themed.astro', why: 'it has more than one closing body tag' }] });
+    });
+
+    it('puts the line once into every file that is a document, wherever it is: layouts, pages and components', () => {
+        const folder = copyOfFixtureFolder('astro-blog');
+        const before = snapshotOfFolder(folder);
+        const plan = planRule('astro', folder, values());
+        expect(plan).toMatchObject({ kind: 'changes', leftOut: [] });
+        const changes = changesOf(plan);
+        expect(changes.map((change) => change.path)).toEqual([
+            'src/components/blog/BlogIndex.astro',
+            'src/layouts/BlogPost.astro',
+            'src/pages/404.astro',
+            'src/pages/blog/[category].astro',
+            'src/pages/blog/author/[slug].astro',
+        ]);
+        for (const change of changes) {
+            // One new line, just above the closing body tag, and nothing else touched.
+            expect(change.after.split(ASTRO_LINE), change.path).toHaveLength(2);
+            expect(change.after.replace(`        ${ASTRO_LINE}\n`, ''), change.path).toBe(before[change.path]);
+            expect(change.after, change.path).toContain(`        ${ASTRO_LINE}\n    </body>`);
+        }
+        // The two pages that only render the component have no body of their own, and are not touched or named.
+        expect(JSON.stringify(plan)).not.toContain('src/pages/blog/index.astro');
+        expect(JSON.stringify(plan)).not.toContain('[page].astro');
+    });
+
+    it('names a document it cannot edit safely beside the ones it can', () => {
+        const folder = copyOfFixtureFolder('astro-blog');
+        write(folder, 'src/layouts/Themed.astro', fixture('astro/Layout-two-bodies.astro'));
+        write(folder, 'src/pages/open.astro', '---\n---\n<html>\n    <body>\n        <h1>Closed by a component</h1>\n        <Footer />\n');
+        const plan = planRule('astro', folder, values());
+        expect(changesOf(plan)).toHaveLength(5);
+        expect(plan).toMatchObject({
+            leftOut: [
+                { path: 'src/layouts/Themed.astro', why: 'it has more than one closing body tag' },
+                { path: 'src/pages/open.astro', why: 'it has no closing body tag' },
+            ],
+        });
     });
 
     it('uses the pages that have a body tag when no layout has one', () => {
@@ -301,10 +352,32 @@ describe('Express and Pug', () => {
         }]);
     });
 
-    it('prefers the layout that is extended over a page that has a body of its own', () => {
+    it('prefers the layout that is extended over a page that has a body of its own, and names that page', () => {
         const folder = copyOfTestProject('express-pug');
         write(folder, 'views/error.pug', 'doctype html\nhtml\n    body\n        h1 Error\n');
-        expect(changesOf(planRule('express-pug', folder, values())).map((change) => change.path)).toEqual(['views/layout.pug']);
+        const plan = planRule('express-pug', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['views/layout.pug']);
+        expect(plan).toMatchObject({ leftOut: [], notPicked: [{ path: 'views/error.pug', why: 'it has a body of its own and no other template extends it' }] });
+    });
+
+    it('names a layout it cannot edit safely beside the one it can', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'views/layouts/shop.pug', fixture('pug/layout-shop.pug'));
+        write(folder, 'views/layouts/print.pug', 'doctype html\nhtml\n  body: block content\n');
+        write(folder, 'views/index.pug', 'extends layouts/shop\n\nblock content\n  h1 Shop\n');
+        write(folder, 'views/receipt.pug', 'extends layouts/print\n\nblock content\n  h1 Receipt\n');
+        const plan = planRule('express-pug', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['views/layouts/shop.pug']);
+        expect(plan).toMatchObject({ leftOut: [{ path: 'views/layouts/print.pug', why: 'something follows body on the same line' }] });
+    });
+
+    it('does not apply when no layout can be edited, and says why for each', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'views/layout.pug', 'doctype html\nhtml\n  body: block content\n');
+        write(folder, 'views/index.pug', 'extends layout\n\nblock content\n  h1 Shop\n');
+        const plan = planRule('express-pug', folder, values());
+        expect(plan).toMatchObject({ kind: 'does-not-apply' });
+        expect(plan.kind === 'does-not-apply' ? plan.why : '').toContain('views/layout.pug: something follows body on the same line');
     });
 
     it('asks which one when two layouts are extended, and edits the ones that were chosen', () => {

@@ -1,0 +1,28 @@
+---
+interface Props {
+    heading: string;
+}
+
+const { heading } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>{heading}</title>
+    </head>
+    <body class="landing">
+        <main>
+            <h1>{heading}</h1>
+            <p>Free delivery on every mug this week.</p>
+        </main>
+    </body>
+</html>
+
+<style>
+    .landing main {
+        max-width: 40rem;
+    }
+</style>

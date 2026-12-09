@@ -1,0 +1,35 @@
+---
+const { title, description, publishedOn } = Astro.props;
+const schemaData = {
+    '@context': 'https://schema.org',
+    '@type': 'BlogPosting',
+    headline: title,
+    description,
+    datePublished: publishedOn,
+};
+---
+
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>{title} | Acme Coffee Journal</title>
+        <meta name="description" content={description} />
+        <script type="application/ld+json" set:html={JSON.stringify(schemaData)} />
+    </head>
+    <body>
+        <header class="site-header">
+            <a href="/blog/">Acme Coffee Journal</a>
+        </header>
+        <article class="post">
+            <h1>{title}</h1>
+            <slot />
+        </article>
+    </body>
+</html>
+
+<script>
+    const header = document.querySelector('.site-header');
+    window.addEventListener('scroll', () => {
+        header?.classList.toggle('is-stuck', window.scrollY > 40);
+    });
+</script>

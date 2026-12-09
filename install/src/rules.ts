@@ -2,7 +2,7 @@ import path from 'node:path';
 import { isFile, listFiles, readText } from './files.ts';
 import type { InstallValues } from './install-values.ts';
 import { addChatToLayout, addWidgetToEntry, chatComponentSource, styleOfSource } from './jsx.ts';
-import { insertAboveClosingBody, countClosingBodies, type ClosingBodyOptions } from './markup.ts';
+import { hasABodyOfItsOwn, insertAboveClosingBody, type ClosingBodyOptions } from './markup.ts';
 import { htmlPages, nextRootLayouts, readProject, staticSiteGenerator, type RuleName } from './project.ts';
 import { addScriptToPugBody, countPugBodies, pugExtendsTargets } from './pug.ts';
 
@@ -28,8 +28,14 @@ export type RulePlan =
         readonly changes: readonly FileChange[];
         /** The npm package the change needs, if any. */
         readonly packageName: string | null;
-        /** Files the rule looked at and did not edit, each with the reason. */
+        /**
+         * Pages (files with a body of their own) that the rule could not edit safely, each with the reason. They
+         * are never passed over in silence: the plan names them before the yes, and the end of the run names them
+         * again.
+         */
         readonly leftOut: ReadonlyArray<{ readonly path: string; readonly why: string }>;
+        /** Files with a body of their own that the rule does not edit by design, named for the same reason. */
+        readonly notPicked: ReadonlyArray<{ readonly path: string; readonly why: string }>;
     }
     /** Several places fit and the rule cannot tell which is right: a person chooses. */
     | { readonly kind: 'choose'; readonly what: string; readonly candidates: readonly string[] }
@@ -52,8 +58,11 @@ function widgetElement(values: InstallValues): string {
     return `<RonzaWidget agentKey="${values.publicKey}"${channel}${scriptOrigin} />`;
 }
 
-/** The line above the closing body tag of each of `files`; the ones without exactly one such tag are left out. */
-function lineInEachFile(folder: string, files: readonly string[], line: string, options: ClosingBodyOptions = {}): RulePlan {
+/**
+ * The line above the closing body tag of each of `files`. Only a file with a body of its own is a page; a page
+ * without exactly one closing body tag at its end is left out, and named.
+ */
+function lineInEachPage(folder: string, files: readonly string[], line: string, options: ClosingBodyOptions = {}): RulePlan {
     const changes: FileChange[] = [];
     const leftOut: Array<{ path: string; why: string }> = [];
     for (const file of files) {
@@ -62,15 +71,17 @@ function lineInEachFile(folder: string, files: readonly string[], line: string, 
             leftOut.push({ path: file, why: NOT_TEXT });
             continue;
         }
+        if (!hasABodyOfItsOwn(before, options)) continue;
         const result = insertAboveClosingBody(before, line, options);
         if (result.ok) changes.push({ path: file, before, after: result.text });
         else leftOut.push({ path: file, why: WHY_NOT_ONE_BODY[result.reason] });
     }
     if (changes.length === 0) {
+        if (leftOut.length === 0) return { kind: 'does-not-apply', why: 'No file has a body tag of its own.' };
         const named = leftOut.map((file) => `${file.path}: ${file.why}`).join('; ');
-        return { kind: 'does-not-apply', why: `No file has exactly one closing body tag (${named}).` };
+        return { kind: 'does-not-apply', why: `No page can be edited safely (${named}).` };
     }
-    return { kind: 'changes', changes, packageName: null, leftOut };
+    return { kind: 'changes', changes, packageName: null, leftOut, notPicked: [] };
 }
 
 /**
@@ -91,7 +102,7 @@ function planHtml(folder: string, values: InstallValues): RulePlan {
     if (pages.length > MOST_PAGES) {
         return { kind: 'does-not-apply', why: `There are more than ${MOST_PAGES} .html pages here. Pages in that number are usually made by a generator: the line belongs in its layout or template.` };
     }
-    return lineInEachFile(folder, pages, values.line);
+    return lineInEachPage(folder, pages, values.line);
 }
 
 const SCRIPT_TAG = /<script\b[^>]*>/gi;
@@ -131,7 +142,7 @@ function planReactVite(folder: string, values: InstallValues): RulePlan {
         }[result.reason];
         return { kind: 'does-not-apply', why: `${entryFile} ${why}.` };
     }
-    return { kind: 'changes', changes: [{ path: entryFile, before, after: result.text }], packageName: REACT_PACKAGE, leftOut: [] };
+    return { kind: 'changes', changes: [{ path: entryFile, before, after: result.text }], packageName: REACT_PACKAGE, leftOut: [], notPicked: [] };
 }
 
 /** Next.js with an app folder: the package, a new client component beside the root layout, rendered after `{children}`. */
@@ -164,28 +175,22 @@ function planNext(folder: string, values: InstallValues): RulePlan {
         ],
         packageName: REACT_PACKAGE,
         leftOut: [],
+        notPicked: [],
     };
 }
 
 /**
- * Astro: the line in each layout (`src/layouts`) that has a body tag; when no layout has one, in the pages that do.
+ * Astro: the line, once, in every `.astro` file under `src` that has a body of its own. Such a file is a document,
+ * whatever folder it is in: a layout, a page that writes its own `<html>`, or a component that holds a whole page
+ * for other pages to render. A page that only uses a layout or such a component has no body and is not touched.
  * `is:inline` is how Astro's documentation loads a script from another website: the tag is written as it is, and
  * Astro does not process or bundle it.
  */
 function planAstro(folder: string, values: InstallValues): RulePlan {
     const line = `<script is:inline async src="${values.scriptAddress}"></script>`;
-    const withBody = (files: string[]) => files.filter((file) => {
-        const text = readText(path.join(folder, file));
-        return text !== null && countClosingBodies(text) > 0;
-    });
-    const isAstroFile = (name: string) => name.endsWith('.astro');
-    const layouts = withBody(listFiles(folder, 'src/layouts', { depth: 4, keep: isAstroFile, atMost: 200 }));
-    // An Astro file may end with its own style and script blocks, after the page's markup.
-    if (layouts.length > 0) return lineInEachFile(folder, layouts, line, { blocksMayFollow: true });
-    const pages = withBody(listFiles(folder, 'src/pages', { depth: 6, keep: isAstroFile, atMost: 2000 }));
-    if (pages.length === 0) return { kind: 'does-not-apply', why: 'No .astro file under src/layouts or src/pages has a body tag.' };
-    if (pages.length > MOST_PAGES) return { kind: 'does-not-apply', why: `More than ${MOST_PAGES} pages have a body tag of their own and no layout has one.` };
-    return lineInEachFile(folder, pages, line, { blocksMayFollow: true });
+    const files = listFiles(folder, 'src', { depth: 8, keep: (name) => name.endsWith('.astro'), atMost: 5000 });
+    if (files.length === 0) return { kind: 'does-not-apply', why: 'There is no .astro file under src.' };
+    return lineInEachPage(folder, files, line, { astro: true });
 }
 
 /** The project file a Pug `extends` names, among the templates that exist. */
@@ -223,29 +228,37 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
     if (withBody.length === 0) return { kind: 'does-not-apply', why: 'No .pug template has a body tag.' };
     const layouts = withBody.filter((template) => extended.has(template));
     const candidates = layouts.length > 0 ? layouts : withBody;
+    // A template with a body of its own beside the layouts (an error page, say) is a page the layout's script does
+    // not reach. The rule does not edit it, and says so.
+    const notPicked = withBody.filter((template) => !candidates.includes(template))
+        .map((template) => ({ path: template, why: 'it has a body of its own and no other template extends it' }));
 
-    let toEdit = candidates;
-    if (candidates.length > 1) {
-        if (chosen === undefined) return { kind: 'choose', what: 'More than one Pug layout has a body tag.', candidates };
-        toEdit = candidates.filter((candidate) => chosen.includes(candidate));
-        if (toEdit.length === 0) return { kind: 'does-not-apply', why: 'None of the layouts was chosen.' };
-    }
-
-    const changes: FileChange[] = [];
-    for (const layout of toEdit) {
+    // What each candidate would become. One that cannot be edited safely is left out, and named.
+    const editable = new Map<string, FileChange>();
+    const leftOut: Array<{ path: string; why: string }> = [];
+    for (const layout of candidates) {
         const before = sources.get(layout) ?? '';
         const result = addScriptToPugBody(before, scriptLine);
-        if (!result.ok) {
-            const why = {
-                'no-body': 'has no body tag',
-                'several-bodies': 'has more than one body tag',
-                'body-line-has-content': 'has something after body on the same line',
-            }[result.reason];
-            return { kind: 'does-not-apply', why: `${layout} ${why}.` };
+        if (result.ok) {
+            editable.set(layout, { path: layout, before, after: result.text });
+        } else {
+            leftOut.push({
+                path: layout,
+                why: { 'no-body': 'it has no body tag', 'several-bodies': 'it has more than one body tag', 'body-line-has-content': 'something follows body on the same line' }[result.reason],
+            });
         }
-        changes.push({ path: layout, before, after: result.text });
     }
-    return { kind: 'changes', changes, packageName: null, leftOut: [] };
+    if (editable.size === 0) {
+        return { kind: 'does-not-apply', why: `No layout can be edited safely (${leftOut.map((file) => `${file.path}: ${file.why}`).join('; ')}).` };
+    }
+
+    let toEdit = [...editable.keys()];
+    if (toEdit.length > 1) {
+        if (chosen === undefined) return { kind: 'choose', what: 'More than one Pug layout has a body tag.', candidates: toEdit };
+        toEdit = toEdit.filter((candidate) => chosen.includes(candidate));
+        if (toEdit.length === 0) return { kind: 'does-not-apply', why: 'None of the layouts was chosen.' };
+    }
+    return { kind: 'changes', changes: toEdit.flatMap((layout) => editable.get(layout) ?? []), packageName: null, leftOut, notPicked };
 }
 
 /** Works out the change of one rule for the project in `folder`. `chosen` answers an earlier `choose`. */

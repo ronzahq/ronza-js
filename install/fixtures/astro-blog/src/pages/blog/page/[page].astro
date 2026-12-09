@@ -1,0 +1,7 @@
+---
+import BlogIndex from '../../../components/blog/BlogIndex.astro';
+const posts = await Astro.glob('../../../content/*.md');
+const page = Number(Astro.params.page);
+---
+
+<BlogIndex posts={posts.slice((page - 1) * 10, page * 10)} page={page} />

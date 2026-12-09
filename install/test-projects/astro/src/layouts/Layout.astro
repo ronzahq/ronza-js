@@ -4,6 +4,11 @@ interface Props {
 }
 
 const { title } = Astro.props;
+const pageData = {
+    '@context': 'https://schema.org',
+    '@type': 'WebPage',
+    name: title,
+};
 ---
 
 <!doctype html>
@@ -12,8 +17,13 @@ const { title } = Astro.props;
         <meta charset="UTF-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <title>{title}</title>
+        <script type="application/ld+json" set:html={JSON.stringify(pageData)} />
     </head>
     <body>
         <slot />
     </body>
 </html>
+
+<script>
+    document.documentElement.dataset.layout = 'ready';
+</script>

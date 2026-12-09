@@ -190,12 +190,30 @@ async function askWhich(context: Context, candidates: readonly string[]): Promis
     }
 }
 
+/** Every page of the plan that does not get the agent: the ones that cannot be edited safely, then the ones the rule does not edit. */
+function pagesNotChanged(plan: Extract<RulePlan, { kind: 'changes' }>): Array<{ readonly path: string; readonly why: string }> {
+    return [...plan.leftOut, ...plan.notPicked];
+}
+
+/** When some pages are left out, what is said counts pages: "in 5 of 7 pages". Null when every page gets the agent. */
+interface PartOfThePages {
+    readonly changed: number;
+    readonly all: number;
+}
+
 function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>, packageCommand: PackageCommand | null): void {
     context.print('');
     context.print('The change (the key is written as pk_… until you sign in):');
     context.print('');
     for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
-    for (const file of plan.leftOut) context.print(`Left as it is: ${shown(file.path)} (${shown(file.why)}).`);
+    const notChanged = pagesNotChanged(plan);
+    if (notChanged.length > 0) {
+        // Never passed over in silence: a page that does not get the agent is named here, before the yes.
+        context.print('Not changed, because the installer cannot add the line to them safely:');
+        for (const file of notChanged) context.print(`  ${shown(file.path)} (${shown(file.why)})`);
+        if (plan.leftOut.length > 0) context.print(`The agent would be added to ${plan.changes.length} of ${plan.changes.length + plan.leftOut.length} pages.`);
+        context.print('');
+    }
     if (packageCommand !== null && packageCommand.runs) {
         // The exact command, with its settings, before the yes. It is made so that no install script runs.
         context.print(`It also adds the package ${plan.packageName}, by running this command in the project's folder (no install scripts are run):`);
@@ -245,19 +263,21 @@ type WaitOutcome = 'seen' | 'refused' | 'not-seen' | 'failed' | 'interrupted';
  *     same address would look the same, so the sentence says exactly that, and the wait ends;
  *   - any other address where it had loaded before: its visitors. Named once, and the wait goes on.
  */
-async function waitForTheAgent(context: Context, accessToken: string, changeWasMade: boolean): Promise<WaitOutcome> {
+async function waitForTheAgent(context: Context, accessToken: string, changeWasMade: boolean, part: PartOfThePages | null = null): Promise<WaitOutcome> {
     // A signal ends the wait and nothing else: what was written stays. The last line says where that leaves things.
     context.interruption.rollback = async () => {
         context.print(`Stopped. ${changeWasMade ? 'The change is kept' : 'Nothing was changed'}; the installer did not see the agent load. Open a page of your website to check it.`);
     };
     try {
-        return await watchForTheAgent(context, accessToken);
+        return await watchForTheAgent(context, accessToken, part);
     } finally {
         if (!context.interruption.requested) context.interruption.rollback = null;
     }
 }
 
-async function watchForTheAgent(context: Context, accessToken: string): Promise<WaitOutcome> {
+async function watchForTheAgent(context: Context, accessToken: string, part: PartOfThePages | null): Promise<WaitOutcome> {
+    // With pages left out, a load proves the agent on the pages that were changed, and is not called more than that.
+    const installed = part === null ? 'The agent is installed.' : `The agent is installed in ${part.changed} of ${part.all} pages; the others are listed below.`;
     const { http, clock } = context.environment;
     const watch = await startWatch(http, clock, context.apiUrl, accessToken);
     if (!watch.ok) {
@@ -292,12 +312,12 @@ async function watchForTheAgent(context: Context, accessToken: string): Promise<
             const seen = sightings.value.filter((sighting) => sighting.kind === 'seen');
             const fresh = seen.find((sighting) => !hadLoadedBefore(sighting.origin));
             if (fresh) {
-                context.print(`Seen on ${printable(fresh.origin)}. The agent is installed.`);
+                context.print(`Seen on ${printable(fresh.origin)}. ${installed}`);
                 return 'seen';
             }
             const onThisMachine = seen.find((sighting) => isDeveloperMachineAddress(sighting.origin));
             if (onThisMachine) {
-                context.print(`Seen on ${printable(onThisMachine.origin)}, where the agent has loaded before. If that is this project, the agent is installed.`);
+                context.print(`Seen on ${printable(onThisMachine.origin)}, where the agent has loaded before. If that is this project, ${installed.charAt(0).toLowerCase()}${installed.slice(1)}`);
                 return 'seen';
             }
             for (const sighting of seen) {
@@ -407,7 +427,10 @@ async function signedIn(context: Context, why: string, work: (accessToken: strin
     }
 }
 
-function whatIsLeft(context: Context, changedFiles: readonly string[], rule: RuleName | null, packageCommandNotRun: string | null): void {
+function whatIsLeft(
+    context: Context, changedFiles: readonly string[], rule: RuleName | null, packageCommandNotRun: string | null,
+    notChanged: ReadonlyArray<{ readonly path: string; readonly why: string }> = [],
+): void {
     context.print('');
     if (changedFiles.length > 0) {
         context.print('Files changed:');
@@ -420,6 +443,12 @@ function whatIsLeft(context: Context, changedFiles: readonly string[], rule: Rul
         context.print('What is left for you:');
     }
     context.print(`  - If your visitors sign in on your website: the section "Sign a visitor in" of the guide, ${guideAddress(context, rule === null ? null : guideOfRule(rule))}`);
+    if (notChanged.length > 0) {
+        // The last thing a person reads: the pages that still have no agent.
+        context.print('');
+        context.print('Not changed, add the line by hand:');
+        for (const file of notChanged) context.print(`  ${shown(file.path)} (${shown(file.why)})`);
+    }
 }
 
 function exitCodeOfWait(outcome: WaitOutcome): number {
@@ -529,11 +558,17 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         return EXIT_CODE.done;
     }
     if (!options.yes) {
+        const pagesInAll = plan.changes.length + plan.leftOut.length;
         if (!terminal.interactive) {
-            print('Nothing was changed. To make this change, run the command again with --yes.');
+            print(plan.leftOut.length > 0
+                ? `Nothing was changed. To add the agent to these ${plan.changes.length} of ${pagesInAll} pages anyway, run the command again with --yes.`
+                : 'Nothing was changed. To make this change, run the command again with --yes.');
             return EXIT_CODE.failed;
         }
-        if (!isYes(await terminal.ask('Make this change? (y/N) '))) {
+        const question = plan.leftOut.length > 0
+            ? `The agent would be added to ${plan.changes.length} of ${pagesInAll} pages. Add it to these ${plan.changes.length} anyway? (y/N) `
+            : 'Make this change? (y/N) ';
+        if (!isYes(await terminal.ask(question))) {
             print('Nothing was changed.');
             return EXIT_CODE.failed;
         }
@@ -656,11 +691,12 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         print(`The agent is in ${changedFiles.map(shown).join(', ')}.`);
 
         // 7. Wait and confirm.
-        const outcome: WaitOutcome | null = options.wait ? await waitForTheAgent(context, accessToken, true) : null;
+        const part: PartOfThePages | null = finalPlan.leftOut.length > 0 ? { changed: finalPlan.changes.length, all: finalPlan.changes.length + finalPlan.leftOut.length } : null;
+        const outcome: WaitOutcome | null = options.wait ? await waitForTheAgent(context, accessToken, true, part) : null;
         if (outcome === 'interrupted') return EXIT_CODE.interrupted;
 
         // 8. What is left. The token is revoked by `signedIn` on the way out.
-        whatIsLeft(context, changedFiles, rule, packageCommandNotRun);
+        whatIsLeft(context, changedFiles, rule, packageCommandNotRun, pagesNotChanged(finalPlan));
         return outcome === null ? EXIT_CODE.done : exitCodeOfWait(outcome);
     });
 }

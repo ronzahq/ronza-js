@@ -1,0 +1,38 @@
+---
+import PostCard from '../../components/blog/PostCard.astro';
+const { category } = Astro.params;
+const posts = await Astro.glob('../../content/*.md');
+const inCategory = posts.filter((post) => post.frontmatter.category === category);
+---
+
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>{category} | Acme Coffee Journal</title>
+        <!-- Structured data for the list of posts -->
+        <script type="application/ld+json" is:inline set:html={JSON.stringify({
+            '@context': 'https://schema.org',
+            '@type': 'CollectionPage',
+            name: `Posts about ${category}`,
+            about: { '@type': 'Thing', name: category },
+            numberOfItems: inCategory.length > 0 ? inCategory.length : 0,
+            note: "more than 3 cups/> a day",
+        })} />
+        <script type="application/ld+json" is:inline set:html={JSON.stringify({
+            '@context': 'https://schema.org',
+            '@type': 'BreadcrumbList',
+            itemListElement: [{ '@type': 'ListItem', position: 1, name: 'Journal' }],
+        })} />
+    </head>
+    <body class="category">
+        <!-- The list -->
+        <h1>Posts about {category}</h1>
+        {inCategory.map((post) => <PostCard post={post} />)}
+    </body>
+</html>
+
+<style>
+    .category h1 {
+        font-size: 2rem;
+    }
+</style>

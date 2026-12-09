@@ -10,7 +10,7 @@ import {
     agentAnswer, SEEN_ON_LOCALHOST, STAND_IN_DEVICE_CODE, STAND_IN_PROMPT, STAND_IN_TOKEN, STAND_IN_USER_CODE, STAND_IN_VERIFICATION_ADDRESS, startStandIn,
     type StandIn,
 } from './stand-in.test-support.ts';
-import { copyOfTestProject, emptyTemporaryFolder, fixture, removeTemporaryFolders, snapshotOfFolder, testProjectFile, TEST_CENTER_LINE, TEST_KEY, TEST_LINE } from './test-support.ts';
+import { copyOfFixtureFolder, copyOfTestProject, emptyTemporaryFolder, fixture, removeTemporaryFolders, snapshotOfFolder, testProjectFile, TEST_CENTER_LINE, TEST_KEY, TEST_LINE } from './test-support.ts';
 
 /**
  * The whole run, against the stand-in server. The terminal, the clock, the browser, git and the package manager are
@@ -174,9 +174,13 @@ const EXPECTED_AFTER: Record<string, Record<string, string>> = {
             '',
         ].join('\n'),
     },
+    // A layout (with a script that closes itself in its head, and its own script block at the end) and a component
+    // that holds a whole page: both are documents. The page that only renders the component is not touched.
     astro: {
         'src/layouts/Layout.astro': testProjectFile('astro', 'src/layouts/Layout.astro')
             .replace('        <slot />\n    </body>', `        <slot />\n        <script is:inline async src="https://cdn.ronza.ai/w/${TEST_KEY}.js"></script>\n    </body>`),
+        'src/components/Landing.astro': testProjectFile('astro', 'src/components/Landing.astro')
+            .replace('        </main>\n    </body>', `        </main>\n        <script is:inline async src="https://cdn.ronza.ai/w/${TEST_KEY}.js"></script>\n    </body>`),
     },
     'express-pug': {
         'views/layout.pug': `${testProjectFile('express-pug', 'views/layout.pug')}        script(async src="https://cdn.ronza.ai/w/${TEST_KEY}.js")\n`,
@@ -1168,7 +1172,7 @@ describe('what is printed from the project and from git', () => {
         expect(outcome.output).not.toContain('\u0007');
         expect(outcome.output).toContain('?? no]0;ownedtes.txt');
         expect(outcome.output).toContain('         </main>[2J<!-- wiped -->');
-        expect(outcome.output).toContain('Left as it is: pa[31mrt.html');
+        expect(outcome.output).toContain('  pa[31mrt.html (it has no closing body tag)');
     });
 });
 
@@ -1192,4 +1196,108 @@ describe('the token and the device code', () => {
             expect(failed.exitCode).toBe(1);
         });
     }
+});
+
+describe('pages the installer cannot edit safely', () => {
+    const ASTRO_LINE = `<script is:inline async src="https://cdn.ronza.ai/w/${TEST_KEY}.js"></script>`;
+    const NOT_CHANGED = 'Not changed, add the line by hand:\n  src/layouts/Themed.astro (it has more than one closing body tag)\n  src/pages/open.astro (it has no closing body tag)';
+
+    /** The made-up blog (five documents the installer can edit) with two more that it cannot. */
+    function blogWithTwoAwkwardPages(): string {
+        const folder = copyOfFixtureFolder('astro-blog');
+        write(folder, 'package.json', JSON.stringify({ dependencies: { astro: '6.4.8' } }));
+        write(folder, 'src/layouts/Themed.astro', fixture('astro/Layout-two-bodies.astro'));
+        write(folder, 'src/pages/open.astro', '---\n---\n<html>\n    <body>\n        <h1>Closed by a component</h1>\n        <Footer />\n');
+        return folder;
+    }
+
+    it('are named with the reason before the yes, and the question says how many pages get the agent', async () => {
+        const folder = blogWithTwoAwkwardPages();
+        const before = snapshotOfFolder(folder);
+        const refused = await run(folder, [], { answers: ['n'] });
+        expect(refused.questions).toEqual(['The agent would be added to 5 of 7 pages. Add it to these 5 anyway? (y/N) ']);
+        const beforeTheQuestion = refused.output.slice(0, refused.output.indexOf('The agent would be added to 5 of 7 pages. Add it'));
+        expect(beforeTheQuestion).toContain('src/layouts/Themed.astro (it has more than one closing body tag)');
+        expect(beforeTheQuestion).toContain('src/pages/open.astro (it has no closing body tag)');
+        expect(refused.exitCode).toBe(1);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requests).toEqual([]);
+    });
+
+    it('with a yes, the others are changed, and the pages left out are the last thing printed', async () => {
+        const folder = blogWithTwoAwkwardPages();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, [], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output.trimEnd().endsWith(NOT_CHANGED)).toBe(true);
+        // What was seen is said for what it is: the agent on some of the pages.
+        expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed in 5 of 7 pages; the others are listed below.');
+        expect(outcome.output).not.toContain('Seen on http://localhost:5173. The agent is installed.');
+        const after = snapshotOfFolder(folder);
+        expect(Object.keys(after).filter((file) => after[file] !== before[file]).sort()).toEqual([
+            'src/components/blog/BlogIndex.astro', 'src/layouts/BlogPost.astro', 'src/pages/404.astro', 'src/pages/blog/[category].astro', 'src/pages/blog/author/[slug].astro',
+        ]);
+        for (const file of Object.keys(after).filter((name) => after[name] !== before[name])) expect(after[file].split(ASTRO_LINE)).toHaveLength(2);
+    });
+
+    it('with no terminal and no --yes, the run ends at the question, with the pages named', async () => {
+        const folder = blogWithTwoAwkwardPages();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, [], { interactive: false });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('The agent would be added to 5 of 7 pages.');
+        expect(outcome.output).toContain('src/pages/open.astro (it has no closing body tag)');
+        expect(outcome.output).toContain('--yes');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requests).toEqual([]);
+    });
+
+    it('with --yes and no terminal, the five are changed, the exit code is 0, and the list of the others comes last', async () => {
+        const folder = blogWithTwoAwkwardPages();
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output.trimEnd().endsWith(NOT_CHANGED)).toBe(true);
+        expect(readFileSync(path.join(folder, 'src/layouts/BlogPost.astro'), 'utf8')).toContain(ASTRO_LINE);
+        expect(readFileSync(path.join(folder, 'src/layouts/Themed.astro'), 'utf8')).toBe(fixture('astro/Layout-two-bodies.astro'));
+    });
+
+    it('a dry run names them too', async () => {
+        const outcome = await run(blogWithTwoAwkwardPages(), ['--dry-run'], { interactive: false });
+        expect(outcome.exitCode).toBe(0);
+        expect(outcome.output).toContain('src/layouts/Themed.astro (it has more than one closing body tag)');
+        expect(outcome.output).toContain('5 of 7 pages');
+    });
+
+    it('when no page can be edited, the project is not recognised: the guide, the prompt, exit code 2, and each page named with its reason', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ dependencies: { astro: '6.4.8' } }));
+        write(folder, 'src/layouts/Themed.astro', fixture('astro/Layout-two-bodies.astro'));
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.output).toContain('src/layouts/Themed.astro: it has more than one closing body tag');
+        expect(outcome.output).toContain(`${standIn.url}/docs/install/coding-assistant`);
+        expect(outcome.output).toContain(STAND_IN_PROMPT);
+    });
+
+    it('holds for plain HTML pages as well', async () => {
+        const folder = copyOfTestProject('html');
+        write(folder, 'part.html', fixture('html/no-closing-body.html'));
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).toContain('The agent would be added to 3 of 4 pages.');
+        expect(outcome.output.trimEnd().endsWith('Not changed, add the line by hand:\n  part.html (it has no closing body tag)')).toBe(true);
+    });
+
+    it('holds for Pug templates as well, and a template nobody extends is named too', async () => {
+        const folder = copyOfTestProject('express-pug');
+        write(folder, 'views/print.pug', 'doctype html\nhtml\n    body: block content\n');
+        write(folder, 'views/receipt.pug', 'extends print\n\nblock content\n    h1 Receipt\n');
+        write(folder, 'views/error.pug', 'doctype html\nhtml\n    body\n        h1 Error\n');
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions[0]).toBe('The agent would be added to 1 of 2 pages. Add it to these 1 anyway? (y/N) ');
+        expect(outcome.output).toContain('views/error.pug (it has a body of its own and no other template extends it)');
+        expect(outcome.output.trimEnd().endsWith('Not changed, add the line by hand:\n  views/print.pug (something follows body on the same line)\n  views/error.pug (it has a body of its own and no other template extends it)')).toBe(true);
+        expect(readFileSync(path.join(folder, 'views/error.pug'), 'utf8')).not.toContain('script(');
+    });
 });

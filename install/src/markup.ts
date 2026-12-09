@@ -13,26 +13,90 @@ export type ClosingBodyResult =
 
 export interface ClosingBodyOptions {
     /**
-     * An Astro file may carry its own `<style>` and `<script>` blocks after the page's markup. They belong to the
-     * component, not to the page that is sent, so they may follow the closing tag there.
+     * The file is an Astro file, not a plain HTML page. Two things differ there. An element may close itself
+     * (`<script ... />`), and its attributes may hold expressions in braces, so a tag is read to its real end. And
+     * the file may carry its own `<style>` and `<script>` blocks after the page's markup: they belong to the
+     * component, not to the page that is sent, so they may follow the closing tag.
      */
-    readonly blocksMayFollow?: boolean;
+    readonly astro?: boolean;
 }
 
-type Span = readonly [start: number, end: number];
+interface OpaqueSpan {
+    readonly start: number;
+    readonly end: number;
+    readonly kind: 'top-block' | 'comment' | 'script' | 'style' | 'template';
+}
 
 const CLOSING_BODY_TAG = /<\/body\s*>/gi;
+const OPENING_BODY_TAG = /<body(?=[\s>/])/gi;
 const OPAQUE_OPENER = /<!--|<(script|style|template)\b/gi;
 /** The code between `---` lines at the top of an Astro file (or the settings at the top of a generator's page). */
 const TOP_BLOCK = /^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
 
+/** The offset just after a quoted string that starts at `from`, with backslash escapes. */
+function afterString(source: string, from: number): number {
+    const quote = source[from];
+    for (let index = from + 1; index < source.length; index += 1) {
+        if (source[index] === '\\') index += 1;
+        else if (source[index] === quote) return index + 1;
+    }
+    return source.length;
+}
+
+/** The offset just after a template literal that starts at `from`, stepping over each `${ ... }` in it. */
+function afterTemplateLiteral(source: string, from: number): number {
+    for (let index = from + 1; index < source.length; index += 1) {
+        if (source[index] === '\\') index += 1;
+        else if (source[index] === '`') return index + 1;
+        else if (source[index] === '$' && source[index + 1] === '{') index = afterExpression(source, index + 1) - 1;
+    }
+    return source.length;
+}
+
+/** The offset just after the `}` that closes the `{` at `from`: braces nest, and strings and template literals are stepped over. */
+function afterExpression(source: string, from: number): number {
+    let index = from + 1;
+    while (index < source.length) {
+        const character = source[index];
+        if (character === '}') return index + 1;
+        if (character === '{') index = afterExpression(source, index);
+        else if (character === '"' || character === '\'') index = afterString(source, index);
+        else if (character === '`') index = afterTemplateLiteral(source, index);
+        else index += 1;
+    }
+    return source.length;
+}
+
+/**
+ * Reads the opening tag of an element in an Astro file, from its `<` at `start`, to its real end: a `>` inside a
+ * quoted attribute value or inside an expression in braces is not the end. `selfClosing` says that the tag ends in
+ * `/>`, so the element has no content and no closing tag.
+ */
+export function readOpeningTag(source: string, start: number): { end: number; selfClosing: boolean } {
+    let index = start + 1;
+    while (index < source.length) {
+        const character = source[index];
+        if (character === '>') return { end: index + 1, selfClosing: source[index - 1] === '/' };
+        if (character === '"' || character === '\'') {
+            // An attribute value in quotes has no escapes: it ends at the next quote of its kind.
+            const closing = source.indexOf(character, index + 1);
+            index = closing === -1 ? source.length : closing + 1;
+        } else if (character === '{') {
+            index = afterExpression(source, index);
+        } else {
+            index += 1;
+        }
+    }
+    return { end: source.length, selfClosing: false };
+}
+
 /** The parts of the text that are not markup: comments, and what is inside script, style and template elements. */
-function opaqueSpans(source: string): Span[] {
-    const spans: Span[] = [];
+function opaqueSpans(source: string, astro: boolean): OpaqueSpan[] {
+    const spans: OpaqueSpan[] = [];
     let position = 0;
     const topBlock = TOP_BLOCK.exec(source);
     if (topBlock) {
-        spans.push([0, topBlock[0].length]);
+        spans.push({ start: 0, end: topBlock[0].length, kind: 'top-block' });
         position = topBlock[0].length;
     }
     for (;;) {
@@ -43,36 +107,67 @@ function opaqueSpans(source: string): Span[] {
         if (opener[0] === '<!--') {
             const closed = source.indexOf('-->', opener.index + 4);
             if (closed !== -1) end = closed + 3;
+            spans.push({ start: opener.index, end, kind: 'comment' });
         } else {
-            const closer = new RegExp(`</${opener[1]}\\s*>`, 'gi');
-            closer.lastIndex = opener.index;
-            const closed = closer.exec(source);
-            if (closed) end = closed.index + closed[0].length;
+            const kind = opener[1].toLowerCase() as 'script' | 'style' | 'template';
+            // In an Astro file the tag is read to its real end, and may close itself: then only the tag is not
+            // markup. In a plain HTML page a tag cannot close itself: the element runs on to its closing tag.
+            const tag = astro ? readOpeningTag(source, opener.index) : null;
+            if (tag?.selfClosing) {
+                end = tag.end;
+            } else {
+                const closer = new RegExp(`</${kind}\\s*>`, 'gi');
+                closer.lastIndex = tag ? tag.end : opener.index;
+                const closed = closer.exec(source);
+                if (closed) end = closed.index + closed[0].length;
+            }
+            spans.push({ start: opener.index, end, kind });
         }
-        spans.push([opener.index, end]);
         position = end;
     }
 }
 
+function isInside(spans: readonly OpaqueSpan[], offset: number): boolean {
+    return spans.some((span) => offset >= span.start && offset < span.end);
+}
+
 /** The closing body tags that are markup, as `[start, end]`. */
-function closingBodies(source: string): Span[] {
-    const opaque = opaqueSpans(source);
+function closingBodies(source: string, spans: readonly OpaqueSpan[]): Array<readonly [number, number]> {
     return [...source.matchAll(CLOSING_BODY_TAG)]
-        .map((match): Span => [match.index, match.index + match[0].length])
-        .filter(([start]) => !opaque.some(([from, to]) => start >= from && start < to));
+        .map((match) => [match.index, match.index + match[0].length] as const)
+        .filter(([start]) => !isInside(spans, start));
 }
 
 /** How many closing body tags the page's markup has. */
-export function countClosingBodies(source: string): number {
-    return closingBodies(source).length;
+export function countClosingBodies(source: string, options: ClosingBodyOptions = {}): number {
+    return closingBodies(source, opaqueSpans(source, options.astro === true)).length;
 }
 
-/** True when only white space, comments and `</html>` follow (and, where allowed, script and style blocks). */
-function onlyTheEndFollows(source: string, from: number, blocksMayFollow: boolean): boolean {
-    const rest = source.slice(from);
-    const withoutComments = rest.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
-    const withoutBlocks = blocksMayFollow ? withoutComments.replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, '') : withoutComments;
-    return /^\s*(?:<\/html\s*>)?\s*$/i.test(withoutBlocks);
+/**
+ * True when the file opens or closes a body in its own markup: it is a document, a page that is sent as it is (or a
+ * layout or a component that holds the whole page), and not a piece that another file wraps.
+ */
+export function hasABodyOfItsOwn(source: string, options: ClosingBodyOptions = {}): boolean {
+    const spans = opaqueSpans(source, options.astro === true);
+    return closingBodies(source, spans).length > 0 || [...source.matchAll(OPENING_BODY_TAG)].some((match) => !isInside(spans, match.index));
+}
+
+/**
+ * True when only white space, comments and `</html>` follow the closing body tag; and, in an Astro file, the file's
+ * own script and style blocks, read the same way as everywhere else (a self-closing one is the tag alone).
+ */
+function onlyTheEndFollows(source: string, from: number, spans: readonly OpaqueSpan[], astro: boolean): boolean {
+    let rest = '';
+    let position = from;
+    for (const span of spans) {
+        if (span.end <= from) continue;
+        const mayFollow = span.kind === 'comment' || (astro && (span.kind === 'script' || span.kind === 'style'));
+        if (!mayFollow) continue;
+        rest += source.slice(position, Math.max(position, span.start));
+        position = Math.max(position, span.end);
+    }
+    rest += source.slice(position);
+    return /^\s*(?:<\/html\s*>)?\s*$/i.test(rest);
 }
 
 /** The indentation of the last line with something on it before `offset`, or null when there is none. */
@@ -87,12 +182,14 @@ function indentationOfLineBefore(source: string, offset: number): string | null 
 }
 
 export function insertAboveClosingBody(source: string, line: string, options: ClosingBodyOptions = {}): ClosingBodyResult {
-    const closingTags = closingBodies(source);
+    const astro = options.astro === true;
+    const spans = opaqueSpans(source, astro);
+    const closingTags = closingBodies(source, spans);
     if (closingTags.length === 0) return { ok: false, reason: 'no-closing-body' };
     if (closingTags.length > 1) return { ok: false, reason: 'several-closing-bodies' };
 
     const [tagOffset, tagEnd] = closingTags[0];
-    if (!onlyTheEndFollows(source, tagEnd, options.blocksMayFollow === true)) return { ok: false, reason: 'content-after-closing-body' };
+    if (!onlyTheEndFollows(source, tagEnd, spans, astro)) return { ok: false, reason: 'content-after-closing-body' };
 
     const lineStartOffset = startOfLine(source, tagOffset);
     const beforeTheTag = source.slice(lineStartOffset, tagOffset);
