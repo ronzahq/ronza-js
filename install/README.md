@@ -68,6 +68,14 @@ these 5 anyway?", and the pages left out are listed again as the last thing it p
 For any other project (Vue, Angular, Next.js with a pages folder, Nuxt, SvelteKit, Remix, React Router in
 framework mode, TanStack Start, Gatsby, Eleventy, Hugo, Jekyll and the rest) it changes nothing: it prints the address of the matching guide and a prompt for your coding assistant.
 
+### A website that changes pages without loading them again
+
+Some websites fetch the next page and swap it in, without a full load: Astro's `ClientRouter`, swup, Turbo,
+Turbolinks, htmx with `hx-boost`, Barba, pjax. On such a website the agent shows on the first page a visitor opens
+and is lost when they follow a link, until a page is loaded again. The line is still the right change, and the
+installer makes it; it says so, before the yes and again at the end, when it finds one of these in the project.
+A React or a Next.js app is not affected.
+
 ## Options
 
 ```

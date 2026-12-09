@@ -1423,3 +1423,53 @@ describe('what a project that is not edited is told', () => {
         expect(snapshotOfFolder(folder)).toEqual(before);
     });
 });
+
+describe('a website that changes pages without loading them again', () => {
+    const WARNING = (found: string) => `This website changes pages without loading them again (${found}). Today the agent shows on the first page a visitor opens and is lost when they follow a link, until the page is loaded again.`;
+
+    it('is warned about in the plan, before the yes, and again in the closing lines; the change is made all the same', async () => {
+        const folder = copyOfTestProject('astro');
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        const warning = WARNING('Astro\'s ClientRouter');
+        expect(outcome.output.split(warning)).toHaveLength(3);
+        const question = outcome.output.indexOf('Make this change?');
+        expect(outcome.output.indexOf(warning)).toBeLessThan(question);
+        expect(outcome.output.slice(0, question)).toContain(`${warning} The change below is still the right one; the agent itself does not handle this kind of navigation yet.`);
+        expect(outcome.output.lastIndexOf(warning)).toBeGreaterThan(outcome.output.indexOf('What is left for you:'));
+        expect(snapshotOfFolder(folder)).toMatchObject(EXPECTED_AFTER.astro);
+    });
+
+    it('with no terminal changes neither the exit code nor what --yes does', async () => {
+        const html = () => {
+            const folder = copyOfTestProject('html');
+            write(folder, 'index.html', testProjectFile('html', 'index.html').replace('</head>', '    <script src="https://unpkg.com/swup@4" defer></script>\n    </head>'));
+            return folder;
+        };
+        const applied = html();
+        const withYes = await run(applied, UNATTENDED, { interactive: false });
+        expect(withYes.exitCode, withYes.output).toBe(0);
+        expect(withYes.output.split(WARNING('swup'))).toHaveLength(3);
+        expect(readFileSync(path.join(applied, 'index.html'), 'utf8')).toContain(TEST_LINE);
+        const withoutYes = await run(html(), [], { interactive: false });
+        expect(withoutYes.exitCode).toBe(1);
+        expect(withoutYes.output.split(WARNING('swup'))).toHaveLength(2);
+        const dryRun = await run(html(), ['--dry-run'], { interactive: false });
+        expect(dryRun.exitCode).toBe(0);
+        expect(dryRun.output).toContain(WARNING('swup'));
+    });
+
+    it('is not said of a project that does not, nor of a React or a Next.js project', async () => {
+        for (const project of ['html', 'express-pug', 'react-vite', 'nextjs']) {
+            const folder = copyOfTestProject(project);
+            if (project === 'react-vite' || project === 'nextjs') {
+                const manifest = JSON.parse(readFileSync(path.join(folder, 'package.json'), 'utf8')) as { dependencies: Record<string, string> };
+                manifest.dependencies.swup = '4.0.0';
+                write(folder, 'package.json', JSON.stringify(manifest, null, 4));
+            }
+            const outcome = await run(folder, UNATTENDED, { interactive: false });
+            expect(outcome.exitCode, outcome.output).toBe(0);
+            expect(outcome.output, project).not.toContain('changes pages without loading them again');
+        }
+    });
+});

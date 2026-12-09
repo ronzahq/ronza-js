@@ -7,6 +7,7 @@ import type { GitState } from './git.ts';
 import { INSTALLER_VERSION, type HttpClient } from './http.ts';
 import { readAgent, readSightings, startWatch } from './install-api.ts';
 import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer, type Channel } from './install-values.ts';
+import { pageSwappingIn, pageSwappingWarning } from './navigation.ts';
 import {
     addPackageCommand, findExistingInstall, findPackageManager, foldersUpTo, guideOfRule, installedAgentKeys, LOCKFILE_NAMES, packageCommandText, readProject, recognise,
     RULE_TITLES, yarnMajorVersion,
@@ -212,8 +213,13 @@ interface PartOfThePages {
     readonly all: number;
 }
 
-function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>, packageCommand: PackageCommand | null): void {
+function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>, packageCommand: PackageCommand | null, pageSwapping: string | null): void {
     context.print('');
+    if (pageSwapping !== null) {
+        // Said before the change is shown: the change is right, and on this website it is not enough.
+        context.print(pageSwappingWarning(pageSwapping, 'below'));
+        context.print('');
+    }
     context.print('The change (the key is written as pk_… until you sign in):');
     context.print('');
     for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
@@ -438,7 +444,10 @@ async function signedIn(context: Context, why: string, work: (accessToken: strin
     }
 }
 
-function whatIsLeft(context: Context, changedFiles: readonly string[], rule: RuleName | null, packageCommandNotRun: string | null, plan: Extract<RulePlan, { kind: 'changes' }> | null = null): void {
+function whatIsLeft(
+    context: Context, changedFiles: readonly string[], rule: RuleName | null, packageCommandNotRun: string | null,
+    plan: Extract<RulePlan, { kind: 'changes' }> | null = null, pageSwapping: string | null = null,
+): void {
     context.print('');
     if (changedFiles.length > 0) {
         context.print('Files changed:');
@@ -451,6 +460,10 @@ function whatIsLeft(context: Context, changedFiles: readonly string[], rule: Rul
         context.print('What is left for you:');
     }
     context.print(`  - If your visitors sign in on your website: the section "Sign a visitor in" of the guide, ${guideAddress(context, rule === null ? null : guideOfRule(rule))}`);
+    if (pageSwapping !== null) {
+        context.print('');
+        context.print(pageSwappingWarning(pageSwapping, 'that was made'));
+    }
     if (plan === null) return;
     if (plan.notPicked.length > 0) {
         context.print('');
@@ -565,7 +578,9 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         packageCommand = addPackageCommand(packageManager.manager, plan.packageName, yarnMajor);
     }
     const commandShown = packageCommand === null ? null : packageCommandText(packageCommand);
-    showChange(context, plan, packageCommand);
+    // A website that swaps its pages loses the agent at the first swap: said now, with the plan, and again at the end.
+    const pageSwapping = pageSwappingIn(rule, reading.project, plan.changes.map((change) => change.path));
+    showChange(context, plan, packageCommand, pageSwapping);
     if (options.dryRun) {
         print('Dry run: nothing was changed.');
         return EXIT_CODE.done;
@@ -709,7 +724,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         if (outcome === 'interrupted') return EXIT_CODE.interrupted;
 
         // 8. What is left. The token is revoked by `signedIn` on the way out.
-        whatIsLeft(context, changedFiles, rule, packageCommandNotRun, finalPlan);
+        whatIsLeft(context, changedFiles, rule, packageCommandNotRun, finalPlan, pageSwapping);
         return outcome === null ? EXIT_CODE.done : exitCodeOfWait(outcome);
     });
 }
