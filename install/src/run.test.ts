@@ -181,6 +181,9 @@ const EXPECTED_AFTER: Record<string, Record<string, string>> = {
             .replace('        <slot />\n    </body>', `        <slot />\n        <script is:inline async src="https://cdn.ronza.ai/w/${TEST_KEY}.js"></script>\n    </body>`),
         'src/components/Landing.astro': testProjectFile('astro', 'src/components/Landing.astro')
             .replace('        </main>\n    </body>', `        </main>\n        <script is:inline async src="https://cdn.ronza.ai/w/${TEST_KEY}.js"></script>\n    </body>`),
+        // A second layout, for pages that change without a full load (Astro's client router).
+        'src/layouts/RouterLayout.astro': testProjectFile('astro', 'src/layouts/RouterLayout.astro')
+            .replace('        <slot />\n    </body>', `        <slot />\n        <script is:inline async src="https://cdn.ronza.ai/w/${TEST_KEY}.js"></script>\n    </body>`),
     },
     'express-pug': {
         'views/layout.pug': `${testProjectFile('express-pug', 'views/layout.pug')}        script(async src="https://cdn.ronza.ai/w/${TEST_KEY}.js")\n`,
@@ -1288,16 +1291,135 @@ describe('pages the installer cannot edit safely', () => {
         expect(outcome.output.trimEnd().endsWith('Not changed, add the line by hand:\n  part.html (it has no closing body tag)')).toBe(true);
     });
 
-    it('holds for Pug templates as well, and a template nobody extends is named too', async () => {
+    it('holds for Pug templates as well; a layout nobody extends and an email are named apart, as left alone', async () => {
         const folder = copyOfTestProject('express-pug');
         write(folder, 'views/print.pug', 'doctype html\nhtml\n    body: block content\n');
         write(folder, 'views/receipt.pug', 'extends print\n\nblock content\n    h1 Receipt\n');
-        write(folder, 'views/error.pug', 'doctype html\nhtml\n    body\n        h1 Error\n');
+        write(folder, 'views/old-layout.pug', 'doctype html\nhtml\n    body\n        block content\n');
+        write(folder, 'views/emails/welcome.pug', 'doctype html\nhtml\n    body\n        h1 Welcome\n');
         const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
         expect(outcome.questions[0]).toBe('The agent would be added to 1 of 2 pages. Add it to these 1 anyway? (y/N) ');
-        expect(outcome.output).toContain('views/error.pug (it has a body of its own and no other template extends it)');
-        expect(outcome.output.trimEnd().endsWith('Not changed, add the line by hand:\n  views/print.pug (something follows body on the same line)\n  views/error.pug (it has a body of its own and no other template extends it)')).toBe(true);
-        expect(readFileSync(path.join(folder, 'views/error.pug'), 'utf8')).not.toContain('script(');
+        const beforeTheQuestion = outcome.output.slice(0, outcome.output.indexOf('The agent would be added to 1 of 2 pages. Add it'));
+        expect(beforeTheQuestion).toContain('Left alone:\n  views/emails/welcome.pug (it is an email, not a page of the website)\n  views/old-layout.pug (no other template extends it)');
+        expect(beforeTheQuestion).toContain('Not changed, because the installer cannot add the line to them safely:\n  views/print.pug (something follows body on the same line)');
+        // At the end the two lists again, and the pages to do by hand last.
+        expect(outcome.output.trimEnd().endsWith('Not changed, add the line by hand:\n  views/print.pug (something follows body on the same line)')).toBe(true);
+        expect(outcome.output.slice(outcome.output.indexOf('Files changed:'))).toContain('Left alone:\n  views/emails/welcome.pug');
+        expect(readFileSync(path.join(folder, 'views/old-layout.pug'), 'utf8')).not.toContain('script(');
+    });
+});
+
+describe('what a project that is not edited is told', () => {
+    it('names the framework with its phrase written whole', async () => {
+        const cases: Array<[Record<string, string>, string]> = [
+            [{ '@angular/core': '20.0.0' }, 'This looks like an Angular app.'],
+            [{ vue: '3.5.0' }, 'This looks like a Vue app.'],
+            [{ '@11ty/eleventy': '3.0.0' }, 'This looks like an Eleventy site.'],
+            [{ 'ember-source': '5.0.0' }, 'This looks like an Ember app.'],
+            [{ next: '14.0.0' }, 'This looks like a Next.js project without an app folder.'],
+        ];
+        for (const [dependencies, sentence] of cases) {
+            const folder = emptyTemporaryFolder();
+            write(folder, 'package.json', JSON.stringify({ dependencies }));
+            const outcome = await run(folder, [], { interactive: false });
+            expect(outcome.exitCode).toBe(2);
+            expect(outcome.output, sentence).toContain(sentence);
+            expect(outcome.output).not.toMatch(/\ba [AEIOU]/);
+        }
+    });
+
+    it('React Router in framework mode: named as such, the coding-assistant guide, and no word of an index.html', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ dependencies: { react: '19.2.0', 'react-dom': '19.2.0', 'react-router': '7.9.0' }, devDependencies: { '@react-router/dev': '7.9.0', vite: '7.1.0' } }));
+        write(folder, 'app/root.jsx', 'import { Outlet, Scripts } from "react-router";\n\nexport function Layout({ children }) {\n  return (\n    <html lang="en">\n      <body>\n        {children}\n        <Scripts />\n      </body>\n    </html>\n  );\n}\n\nexport default function App() {\n  return <Outlet />;\n}\n');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.output).toContain('This looks like a React Router app in framework mode.');
+        expect(outcome.output).toContain(`${standIn.url}/docs/install/coding-assistant`);
+        expect(outcome.output).not.toContain('index.html');
+        expect(outcome.output).not.toContain('React with Vite');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+    });
+
+    it('a Next.js project with an app folder is never told that Next.js projects are not edited: it is told the reason', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ dependencies: { next: '16.0.7', react: '19.2.0' } }));
+        write(folder, 'app/layout.tsx', 'export default function Layout({ children }: { children: React.ReactNode }) {\n  return <main>{children}</main>;\n}\n');
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.output).toContain('No layout file under the app folder renders the html element.');
+        expect(outcome.output).not.toContain('does not edit');
+        expect(outcome.output).toContain(`${standIn.url}/docs/install/nextjs`);
+    });
+
+    it('a Next.js app whose root layout is under a folder of its own is edited there', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ dependencies: { next: '16.0.7', react: '19.2.0', 'react-dom': '19.2.0' } }));
+        write(folder, 'app/[locale]/layout.jsx', 'export default function LocaleLayout({ children, params }) {\n  return (\n    <html lang="en">\n      <body>{children}</body>\n    </html>\n  );\n}\n');
+        write(folder, 'app/[locale]/page.jsx', 'export default function Page() {\n  return <h1>Home</h1>;\n}\n');
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(readFileSync(path.join(folder, 'app/[locale]/layout.jsx'), 'utf8')).toContain('<body>{children}<RonzaChat /></body>');
+        expect(readFileSync(path.join(folder, 'app/[locale]/ronza-chat.jsx'), 'utf8')).toContain(`<RonzaWidget agentKey="${TEST_KEY}" />`);
+    });
+
+    it('several root layouts with no terminal: the list, nothing changed, exit code 1; in a terminal, "a" takes them all', async () => {
+        function twoRootLayouts(): string {
+            const folder = emptyTemporaryFolder();
+            const layout = 'export default function RootLayout({ children }) {\n  return (\n    <html lang="en">\n      <body>{children}</body>\n    </html>\n  );\n}\n';
+            write(folder, 'package.json', JSON.stringify({ dependencies: { next: '16.0.7' } }));
+            write(folder, 'app/(shop)/layout.jsx', layout);
+            write(folder, 'app/(admin)/layout.jsx', layout);
+            return folder;
+        }
+        const unattended = twoRootLayouts();
+        const before = snapshotOfFolder(unattended);
+        const listed = await run(unattended, UNATTENDED, { interactive: false });
+        expect(listed.exitCode).toBe(1);
+        expect(listed.output).toContain('1. app/(admin)/layout.jsx');
+        expect(listed.output).toContain('2. app/(shop)/layout.jsx');
+        expect(snapshotOfFolder(unattended)).toEqual(before);
+
+        const attended = twoRootLayouts();
+        const all = await run(attended, ['--no-wait', '--no-package-install'], { answers: ['a', 'y', ''] });
+        expect(all.exitCode, all.output).toBe(0);
+        for (const group of ['(shop)', '(admin)']) {
+            expect(readFileSync(path.join(attended, 'app', group, 'layout.jsx'), 'utf8')).toContain('<RonzaChat />');
+            expect(readFileSync(path.join(attended, 'app', group, 'ronza-chat.jsx'), 'utf8')).toContain('RonzaWidget');
+        }
+    });
+
+    it('a folder of generator templates is not taken for plain pages, with or without the generator\'s files', async () => {
+        const jekyll = emptyTemporaryFolder();
+        write(jekyll, '_config.yml', 'title: Site\n');
+        write(jekyll, '_layouts/default.html', '<!doctype html>\n<html>\n  <head>\n    <title>{{ page.title }}</title>\n  </head>\n  <body>\n    {{ content }}\n  </body>\n</html>\n');
+        write(jekyll, 'index.html', '---\nlayout: default\ntitle: Home\n---\n<h1>Home</h1>\n');
+        const hugo = emptyTemporaryFolder();
+        write(hugo, 'theme.toml', 'name = "Plain"\n');
+        write(hugo, 'layouts/baseof.html', '<!doctype html>\n<html>\n<head>\n    {{ partial "head.html" . }}\n</head>\n<body>\n    {{ block "main" . }}{{ end }}\n</body>\n</html>\n');
+        const unnamed = emptyTemporaryFolder();
+        write(unnamed, 'templates/base.html', '<!doctype html>\n<html>\n<head></head>\n<body>\n    {% block content %}{% endblock %}\n</body>\n</html>\n');
+        for (const [folder, sentence] of [[jekyll, 'This looks like a Jekyll site.'], [hugo, 'This looks like a Hugo site.'], [unnamed, 'template']]) {
+            const before = snapshotOfFolder(folder);
+            const outcome = await run(folder, UNATTENDED, { interactive: false });
+            expect(outcome.exitCode, outcome.output).toBe(2);
+            expect(outcome.output).toContain(sentence);
+            expect(snapshotOfFolder(folder)).toEqual(before);
+        }
+    });
+
+    it('output that a build tool wrote from pieces is not edited: the built page and the pieces stay as they are', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'built', scripts: { build: 'html-includes --src src --dest .' }, devDependencies: { 'html-includes': '^5.0.0' } }));
+        write(folder, 'index.html', '<!doctype html>\n<html lang="en" amp>\n  <head>\n    <title>Built</title>\n  </head>\n  <body>\n    <h1>Built</h1>\n  </body>\n</html>\n');
+        write(folder, 'src/_body.html', '  <body>\n    <h1>Built</h1>\n  </body>\n');
+        write(folder, 'src/index.html', '<!doctype html>\n<html lang="en" amp>\n  ${require("./_head.html")}\n  ${require("./_body.html")}\n</html>\n');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.output).toContain('This looks like a site built with html-includes.');
+        expect(snapshotOfFolder(folder)).toEqual(before);
     });
 });

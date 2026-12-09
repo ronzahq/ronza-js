@@ -52,11 +52,11 @@ Guides for doing the same by hand: https://ronza.ai/docs/install
 
 | Project | Recognised by | The change |
 |---|---|---|
-| Plain HTML | `.html` pages, and no framework or static-site generator | the install line above `</body>` in each page of the folder and one level down; never in a page that a build wrote or that git ignores |
+| Plain HTML | `.html` pages, and no framework, static-site generator or include tool | the install line above `</body>` in each whole page, at any depth (up to 300 pages); never in a piece of a page, a template, an AMP page, or a page that a build wrote or that git ignores |
 | React with Vite | `vite` and `react` | adds `@ronza.ai/react`; renders `<RonzaWidget />` once in the entry file, beside the root component |
-| Next.js with an app folder | `next`, and `app/layout` or `src/app/layout` | adds `@ronza.ai/react`; a new client component `ronza-chat` beside the root layout, rendered after `{children}` |
+| Next.js with an app folder | `next`, and an `app` or `src/app` folder | adds `@ronza.ai/react`; a new client component `ronza-chat` beside the root layout (the layout that renders `<html>`, wherever it is), rendered after `{children}` |
 | Astro | `astro` | the line, marked `is:inline`, above `</body>` in every `.astro` file under `src` that has a body of its own: layouts, pages, and components that hold a whole page |
-| Express with Pug | `express` and `pug` | the script as the last child of `body` in the layout the other templates extend |
+| Express with Pug | `express` and `pug` | the script as the last child of `body` in the layout the other templates extend, and in each page that has a body of its own; emails are left alone |
 
 An edit is made only at an exact, expected place: one `</body>`, one `render(...)`, one `{children}`. When
 several places fit (two layouts, say), it lists them and asks.
@@ -65,8 +65,8 @@ No page is passed over in silence. A page the installer cannot edit safely (two 
 with the reason before you say yes, the question becomes "The agent would be added to 5 of 7 pages. Add it to
 these 5 anyway?", and the pages left out are listed again as the last thing it prints.
 
-For any other project (Vue, Angular, Next.js with a pages folder, Nuxt, SvelteKit, Remix, Gatsby, Eleventy, Hugo,
-Jekyll and the rest) it changes nothing: it prints the address of the matching guide and a prompt for your coding assistant.
+For any other project (Vue, Angular, Next.js with a pages folder, Nuxt, SvelteKit, Remix, React Router in
+framework mode, TanStack Start, Gatsby, Eleventy, Hugo, Jekyll and the rest) it changes nothing: it prints the address of the matching guide and a prompt for your coding assistant.
 
 ## Options
 

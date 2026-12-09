@@ -152,6 +152,44 @@ export function hasABodyOfItsOwn(source: string, options: ClosingBodyOptions = {
     return closingBodies(source, spans).length > 0 || [...source.matchAll(OPENING_BODY_TAG)].some((match) => !isInside(spans, match.index));
 }
 
+/** The text with everything that is not markup taken out: comments, and the content of script, style and template elements. */
+function markupOnly(source: string, spans: readonly OpaqueSpan[]): string {
+    let markup = '';
+    let position = 0;
+    for (const span of spans) {
+        markup += source.slice(position, Math.max(position, span.start));
+        position = Math.max(position, span.end);
+    }
+    return markup + source.slice(position);
+}
+
+/**
+ * True for a whole HTML document: it has a doctype or an html element, and it opens a head or a body. A piece that
+ * a build puts into a page (a body alone, a card, a header) is not one, and is never a page to edit.
+ */
+export function isAWholeDocument(source: string): boolean {
+    const markup = markupOnly(source, opaqueSpans(source, false));
+    return /<!doctype\s+html|<html(?=[\s>])/i.test(markup) && /<(?:head|body)(?=[\s>])/i.test(markup);
+}
+
+/** True for an AMP page (`<html amp>` or `<html \u26a1>`): AMP allows no script of this kind, so the line cannot go there. */
+export function isAnAmpPage(source: string): boolean {
+    return /<html\b[^>]*?\s(?:amp|\u26a1)(?=[\s=>])/i.test(source);
+}
+
+const TEMPLATE_SYNTAX = /\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}|<%[=-]?[\s\S]*?%>|@@include\(|<include\b|\$\{require\(/;
+
+/**
+ * True for a file a site generator or an include tool reads, not a page as it is sent: it starts with a block of
+ * settings between `---` lines, or its markup holds template syntax (`{{ ... }}`, `{% ... %}`, `<%= ... %>`,
+ * `@@include(`, `<include `, `${require(`). The same signs inside a script are a template the page fills in the
+ * browser, and do not count.
+ */
+export function isAGeneratorTemplate(source: string): boolean {
+    const spans = opaqueSpans(source, false);
+    return spans.some((span) => span.kind === 'top-block') || TEMPLATE_SYNTAX.test(markupOnly(source, spans));
+}
+
 /**
  * True when only white space, comments and `</html>` follow the closing body tag; and, in an Astro file, the file's
  * own script and style blocks, read the same way as everywhere else (a self-closing one is the tag alone).

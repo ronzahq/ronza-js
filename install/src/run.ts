@@ -190,9 +190,20 @@ async function askWhich(context: Context, candidates: readonly string[]): Promis
     }
 }
 
-/** Every page of the plan that does not get the agent: the ones that cannot be edited safely, then the ones the rule does not edit. */
-function pagesNotChanged(plan: Extract<RulePlan, { kind: 'changes' }>): Array<{ readonly path: string; readonly why: string }> {
-    return [...plan.leftOut, ...plan.notPicked];
+/** The most files a list names one by one; the rest are counted. */
+const MOST_FILES_NAMED = 30;
+
+function printNamed(context: Context, files: ReadonlyArray<{ readonly path: string; readonly why: string }>): void {
+    for (const file of files.slice(0, MOST_FILES_NAMED)) context.print(`  ${shown(file.path)} (${shown(file.why)})`);
+    if (files.length > MOST_FILES_NAMED) context.print(`  and ${files.length - MOST_FILES_NAMED} more`);
+}
+
+/** The files the rule leaves alone by design (an email, a layout nothing extends): named, and not as something to fix. */
+function printLeftAlone(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>): void {
+    if (plan.notPicked.length === 0) return;
+    context.print('Left alone:');
+    printNamed(context, plan.notPicked);
+    context.print('');
 }
 
 /** When some pages are left out, what is said counts pages: "in 5 of 7 pages". Null when every page gets the agent. */
@@ -206,12 +217,12 @@ function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' 
     context.print('The change (the key is written as pk_… until you sign in):');
     context.print('');
     for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
-    const notChanged = pagesNotChanged(plan);
-    if (notChanged.length > 0) {
-        // Never passed over in silence: a page that does not get the agent is named here, before the yes.
+    // Never passed over in silence: a page that does not get the agent is named here, before the yes.
+    printLeftAlone(context, plan);
+    if (plan.leftOut.length > 0) {
         context.print('Not changed, because the installer cannot add the line to them safely:');
-        for (const file of notChanged) context.print(`  ${shown(file.path)} (${shown(file.why)})`);
-        if (plan.leftOut.length > 0) context.print(`The agent would be added to ${plan.changes.length} of ${plan.changes.length + plan.leftOut.length} pages.`);
+        printNamed(context, plan.leftOut);
+        context.print(`The agent would be added to ${plan.changes.length} of ${plan.changes.length + plan.leftOut.length} pages.`);
         context.print('');
     }
     if (packageCommand !== null && packageCommand.runs) {
@@ -427,10 +438,7 @@ async function signedIn(context: Context, why: string, work: (accessToken: strin
     }
 }
 
-function whatIsLeft(
-    context: Context, changedFiles: readonly string[], rule: RuleName | null, packageCommandNotRun: string | null,
-    notChanged: ReadonlyArray<{ readonly path: string; readonly why: string }> = [],
-): void {
+function whatIsLeft(context: Context, changedFiles: readonly string[], rule: RuleName | null, packageCommandNotRun: string | null, plan: Extract<RulePlan, { kind: 'changes' }> | null = null): void {
     context.print('');
     if (changedFiles.length > 0) {
         context.print('Files changed:');
@@ -443,11 +451,16 @@ function whatIsLeft(
         context.print('What is left for you:');
     }
     context.print(`  - If your visitors sign in on your website: the section "Sign a visitor in" of the guide, ${guideAddress(context, rule === null ? null : guideOfRule(rule))}`);
-    if (notChanged.length > 0) {
-        // The last thing a person reads: the pages that still have no agent.
+    if (plan === null) return;
+    if (plan.notPicked.length > 0) {
         context.print('');
+        printLeftAlone(context, plan);
+    }
+    if (plan.leftOut.length > 0) {
+        // The last thing a person reads: the pages that still have no agent.
+        if (plan.notPicked.length === 0) context.print('');
         context.print('Not changed, add the line by hand:');
-        for (const file of notChanged) context.print(`  ${shown(file.path)} (${shown(file.why)})`);
+        printNamed(context, plan.leftOut);
     }
 }
 
@@ -518,7 +531,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
 
     const recognition = options.framework !== null ? { kind: 'rule' as const, rule: options.framework } : recognise(reading.project);
     if (recognition.kind === 'named') {
-        return notRecognised(context, `This looks like a ${recognition.name} project. This version of the installer does not edit ${recognition.name} projects.`, recognition.guide);
+        return notRecognised(context, `This looks like ${recognition.phrase}. This version of the installer does not edit projects of that kind.`, recognition.guide);
     }
     if (recognition.kind === 'unknown') {
         return notRecognised(context, 'The installer does not recognise what this project is built with.', 'coding-assistant');
@@ -696,7 +709,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         if (outcome === 'interrupted') return EXIT_CODE.interrupted;
 
         // 8. What is left. The token is revoked by `signedIn` on the way out.
-        whatIsLeft(context, changedFiles, rule, packageCommandNotRun, pagesNotChanged(finalPlan));
+        whatIsLeft(context, changedFiles, rule, packageCommandNotRun, finalPlan);
         return outcome === null ? EXIT_CODE.done : exitCodeOfWait(outcome);
     });
 }

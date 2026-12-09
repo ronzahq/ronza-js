@@ -62,6 +62,11 @@ export function pugExtendsTargets(source: string): string[] {
     });
 }
 
+/** True when the template declares a block for other templates to fill (`block content`): the mark of a layout. */
+export function declaresPugBlocks(source: string): boolean {
+    return linesOf(source).some((line) => !line.insideText && /^block\s+(?!append\b|prepend\b)[\w-]+/.test(line.content));
+}
+
 function indentUnitOfTemplate(lines: readonly PugLine[]): string {
     let smallest = 0;
     for (const line of lines) {

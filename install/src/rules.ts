@@ -1,10 +1,10 @@
 import path from 'node:path';
 import { isFile, listFiles, readText } from './files.ts';
 import type { InstallValues } from './install-values.ts';
-import { addChatToLayout, addWidgetToEntry, chatComponentSource, styleOfSource } from './jsx.ts';
-import { hasABodyOfItsOwn, insertAboveClosingBody, type ClosingBodyOptions } from './markup.ts';
-import { htmlPages, nextRootLayouts, readProject, staticSiteGenerator, type RuleName } from './project.ts';
-import { addScriptToPugBody, countPugBodies, pugExtendsTargets } from './pug.ts';
+import { addChatToLayout, addWidgetToEntry, chatComponentSource, rendersTheHtmlElement, styleOfSource } from './jsx.ts';
+import { hasABodyOfItsOwn, insertAboveClosingBody, isAGeneratorTemplate, isAnAmpPage, isAWholeDocument, type ClosingBodyOptions } from './markup.ts';
+import { htmlPages, MOST_HTML_PAGES, nextAppFolder, nextLayouts, readProject, staticSiteGenerator, type RuleName } from './project.ts';
+import { addScriptToPugBody, countPugBodies, declaresPugBlocks, pugExtendsTargets } from './pug.ts';
 
 /**
  * The five rules. Each one works out the change for a project and writes nothing: the result is the list of files
@@ -42,7 +42,6 @@ export type RulePlan =
     | { readonly kind: 'does-not-apply'; readonly why: string };
 
 const REACT_PACKAGE = '@ronza.ai/react';
-const MOST_PAGES = 50;
 
 const WHY_NOT_ONE_BODY = {
     'no-closing-body': 'it has no closing body tag',
@@ -85,24 +84,61 @@ function lineInEachPage(folder: string, files: readonly string[], line: string, 
 }
 
 /**
- * Plain HTML: the line in every `.html` page of the folder and of its direct sub-folders. Not deeper, and never in
- * a page a build wrote: not in node_modules, the usual output folders or hidden folders, not in a page git ignores,
- * and not at all in the project of a static-site generator, where the line belongs in a template. A folder with
- * more than 50 pages is left alone for the same reason.
+ * Plain HTML: the line in every page of the folder, at any depth. A page is a whole document (a doctype or an html
+ * element, and a head or a body); a piece that a build puts into pages is not one. Never in a page a build wrote:
+ * not in node_modules, the usual output folders or hidden folders, not in a page git ignores, and not at all in the
+ * project of a static-site generator or an include tool, where the line belongs in a template.
+ *
+ * Named and left as they are: an AMP page, a page that holds a generator's template syntax, a page without one
+ * closing body tag at its end, and the pages past the first 300.
  */
 function planHtml(folder: string, values: InstallValues): RulePlan {
     const reading = readProject(folder);
     if (!reading.ok) return { kind: 'does-not-apply', why: reading.problem };
     const generator = staticSiteGenerator(reading.project);
     if (generator !== null) {
-        return { kind: 'does-not-apply', why: `This is a ${generator} project: its pages are made from templates, and the line belongs in the layout or template every page shares.` };
+        return { kind: 'does-not-apply', why: `This is ${generator.phrase}: its pages are made from templates, and the line belongs in the layout or template every page shares.` };
     }
-    const pages = htmlPages(reading.project);
-    if (pages.length === 0) return { kind: 'does-not-apply', why: 'There is no .html page of the project\'s own in this folder or one level down.' };
-    if (pages.length > MOST_PAGES) {
-        return { kind: 'does-not-apply', why: `There are more than ${MOST_PAGES} .html pages here. Pages in that number are usually made by a generator: the line belongs in its layout or template.` };
+    const files = htmlPages(reading.project);
+    if (files.length === 0) return { kind: 'does-not-apply', why: 'There is no .html page of the project\'s own in this folder.' };
+
+    const changes: FileChange[] = [];
+    const leftOut: Array<{ path: string; why: string }> = [];
+    const pastTheLimit: Array<{ path: string; why: string }> = [];
+    let templates = 0;
+    for (const file of files) {
+        const before = readText(path.join(folder, file));
+        if (before === null) {
+            leftOut.push({ path: file, why: NOT_TEXT });
+            continue;
+        }
+        if (!isAWholeDocument(before)) continue;
+        if (isAnAmpPage(before)) {
+            leftOut.push({ path: file, why: 'an AMP page cannot carry this script' });
+            continue;
+        }
+        if (isAGeneratorTemplate(before)) {
+            templates += 1;
+            leftOut.push({ path: file, why: 'it is a template of a site generator, not a plain page' });
+            continue;
+        }
+        if (changes.length >= MOST_HTML_PAGES) {
+            pastTheLimit.push({ path: file, why: `it is past the ${MOST_HTML_PAGES} pages the installer changes in one run` });
+            continue;
+        }
+        const result = insertAboveClosingBody(before, values.line);
+        if (result.ok) changes.push({ path: file, before, after: result.text });
+        else leftOut.push({ path: file, why: WHY_NOT_ONE_BODY[result.reason] });
     }
-    return lineInEachPage(folder, pages, values.line);
+    if (changes.length === 0) {
+        if (leftOut.length === 0) return { kind: 'does-not-apply', why: 'No .html file here is a whole page (a doctype or an html element, and a head or a body).' };
+        const named = leftOut.slice(0, 10).map((file) => `${file.path}: ${file.why}`).join('; ') + (leftOut.length > 10 ? `; and ${leftOut.length - 10} more` : '');
+        if (templates === leftOut.length) {
+            return { kind: 'does-not-apply', why: `The pages here are templates of a site generator, not plain pages: the line belongs in the layout every page shares (${named}).` };
+        }
+        return { kind: 'does-not-apply', why: `No page can be edited safely (${named}).` };
+    }
+    return { kind: 'changes', changes, packageName: null, leftOut: [...leftOut, ...pastTheLimit], notPicked: [] };
 }
 
 const SCRIPT_TAG = /<script\b[^>]*>/gi;
@@ -145,38 +181,66 @@ function planReactVite(folder: string, values: InstallValues): RulePlan {
     return { kind: 'changes', changes: [{ path: entryFile, before, after: result.text }], packageName: REACT_PACKAGE, leftOut: [], notPicked: [] };
 }
 
-/** Next.js with an app folder: the package, a new client component beside the root layout, rendered after `{children}`. */
-function planNext(folder: string, values: InstallValues): RulePlan {
-    const layouts = nextRootLayouts(folder);
-    if (layouts.length === 0) return { kind: 'does-not-apply', why: 'There is no app/layout or src/app/layout (.tsx, .jsx or .js).' };
-    if (layouts.length > 1) return { kind: 'does-not-apply', why: `There is more than one root layout: ${layouts.join(', ')}.` };
-    const layout = layouts[0];
-    const appFolder = path.posix.dirname(layout);
-    const taken = ['tsx', 'jsx', 'ts', 'js'].map((extension) => `${appFolder}/ronza-chat.${extension}`).find((file) => isFile(path.join(folder, file)));
-    if (taken) return { kind: 'does-not-apply', why: `${taken} is already there.` };
-
-    const before = readText(path.join(folder, layout));
-    if (before === null) return { kind: 'does-not-apply', why: `${layout}: ${NOT_TEXT}.` };
-    const result = addChatToLayout(before, { fileName: layout });
+/** What one root layout of a Next.js app becomes: the layout with the component in it, and the new component beside it. */
+function nextLayoutChange(folder: string, layout: string, source: string, values: InstallValues): { ok: true; changes: FileChange[] } | { ok: false; why: string } {
+    const layoutFolder = path.posix.dirname(layout);
+    const taken = ['tsx', 'jsx', 'ts', 'js'].map((extension) => `${layoutFolder}/ronza-chat.${extension}`).find((file) => isFile(path.join(folder, file)));
+    if (taken) return { ok: false, why: `${taken} is already there` };
+    const result = addChatToLayout(source, { fileName: layout });
     if (!result.ok) {
-        const why = {
-            'not-readable-as-code': 'could not be read as code',
-            'children-not-rendered': 'does not render {children}',
-            'children-rendered-several-times': 'renders {children} more than once',
-        }[result.reason];
-        return { kind: 'does-not-apply', why: `${layout} ${why}.` };
+        return {
+            ok: false,
+            why: {
+                'not-readable-as-code': 'it could not be read as code',
+                'children-not-rendered': 'it does not render {children}',
+                'children-rendered-several-times': 'it renders {children} more than once',
+            }[result.reason],
+        };
     }
-    const componentFile = `${appFolder}/ronza-chat.${layout.endsWith('.tsx') ? 'tsx' : 'jsx'}`;
+    const componentFile = `${layoutFolder}/ronza-chat.${layout.endsWith('.tsx') || layout.endsWith('.ts') ? 'tsx' : 'jsx'}`;
     return {
-        kind: 'changes',
+        ok: true,
         changes: [
-            { path: layout, before, after: result.text },
-            { path: componentFile, before: null, after: chatComponentSource({ widgetElement: widgetElement(values), style: styleOfSource(before) }) },
+            { path: layout, before: source, after: result.text },
+            { path: componentFile, before: null, after: chatComponentSource({ widgetElement: widgetElement(values), style: styleOfSource(source) }) },
         ],
-        packageName: REACT_PACKAGE,
-        leftOut: [],
-        notPicked: [],
     };
+}
+
+/**
+ * Next.js with an app folder: the package, a new client component beside the root layout, rendered after
+ * `{children}`. The root layout is the layout file that renders the `<html>` element, in whatever folder of the app
+ * it is (`app/layout`, `app/[locale]/layout`, a route group). An app whose route groups have a root layout each has
+ * several: they are named, and a person says which.
+ */
+function planNext(folder: string, values: InstallValues, chosen: readonly string[] | undefined): RulePlan {
+    if (nextAppFolder(folder) === null) return { kind: 'does-not-apply', why: 'There is no app folder (app or src/app).' };
+    const rootLayouts: Array<{ layout: string; source: string }> = [];
+    for (const layout of nextLayouts(folder)) {
+        const source = readText(path.join(folder, layout));
+        if (source !== null && rendersTheHtmlElement(source, layout)) rootLayouts.push({ layout, source });
+    }
+    if (rootLayouts.length === 0) return { kind: 'does-not-apply', why: 'No layout file under the app folder renders the html element.' };
+
+    const editable = new Map<string, FileChange[]>();
+    const leftOut: Array<{ path: string; why: string }> = [];
+    for (const { layout, source } of rootLayouts) {
+        const change = nextLayoutChange(folder, layout, source, values);
+        if (change.ok) editable.set(layout, change.changes);
+        else leftOut.push({ path: layout, why: change.why });
+    }
+    if (editable.size === 0) {
+        return { kind: 'does-not-apply', why: leftOut.map((file) => `${file.path}: ${file.why}`).join('; ').replace(/^(\S+): it /, '$1 ').concat('.') };
+    }
+    let toEdit = [...editable.keys()];
+    if (toEdit.length > 1) {
+        if (chosen === undefined) {
+            return { kind: 'choose', what: 'More than one layout under the app folder renders the html element (route groups with a root layout each).', candidates: toEdit };
+        }
+        toEdit = toEdit.filter((layout) => chosen.includes(layout));
+        if (toEdit.length === 0) return { kind: 'does-not-apply', why: 'None of the root layouts was chosen.' };
+    }
+    return { kind: 'changes', changes: toEdit.flatMap((layout) => editable.get(layout) ?? []), packageName: REACT_PACKAGE, leftOut, notPicked: [] };
 }
 
 /**
@@ -226,39 +290,51 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
     }
     const withBody = templates.filter((template) => sources.has(template) && countPugBodies(sources.get(template) ?? '') > 0);
     if (withBody.length === 0) return { kind: 'does-not-apply', why: 'No .pug template has a body tag.' };
-    const layouts = withBody.filter((template) => extended.has(template));
-    const candidates = layouts.length > 0 ? layouts : withBody;
-    // A template with a body of its own beside the layouts (an error page, say) is a page the layout's script does
-    // not reach. The rule does not edit it, and says so.
-    const notPicked = withBody.filter((template) => !candidates.includes(template))
-        .map((template) => ({ path: template, why: 'it has a body of its own and no other template extends it' }));
 
-    // What each candidate would become. One that cannot be edited safely is left out, and named.
+    // Three kinds of template with a body. A layout: other templates extend it. A page of its own: it extends
+    // nothing and nothing extends it, so it is sent as it is. And two kinds that are left alone and named: an
+    // email (by its folder or name), and a layout that nothing extends (it declares blocks for templates that are
+    // not there), which no page of the website is made from.
+    const notPicked: Array<{ path: string; why: string }> = [];
+    const layouts: string[] = [];
+    const pages: string[] = [];
+    for (const template of withBody) {
+        const source = sources.get(template) ?? '';
+        if (/e?mail|newsletter/i.test(template)) notPicked.push({ path: template, why: 'it is an email, not a page of the website' });
+        else if (extended.has(template)) layouts.push(template);
+        else if (pugExtendsTargets(source).length === 0 && declaresPugBlocks(source)) notPicked.push({ path: template, why: 'no other template extends it' });
+        else pages.push(template);
+    }
+
+    // What each one would become. One that cannot be edited safely is left out, and named.
     const editable = new Map<string, FileChange>();
     const leftOut: Array<{ path: string; why: string }> = [];
-    for (const layout of candidates) {
-        const before = sources.get(layout) ?? '';
+    for (const template of [...layouts, ...pages]) {
+        const before = sources.get(template) ?? '';
         const result = addScriptToPugBody(before, scriptLine);
         if (result.ok) {
-            editable.set(layout, { path: layout, before, after: result.text });
+            editable.set(template, { path: template, before, after: result.text });
         } else {
             leftOut.push({
-                path: layout,
+                path: template,
                 why: { 'no-body': 'it has no body tag', 'several-bodies': 'it has more than one body tag', 'body-line-has-content': 'something follows body on the same line' }[result.reason],
             });
         }
     }
     if (editable.size === 0) {
-        return { kind: 'does-not-apply', why: `No layout can be edited safely (${leftOut.map((file) => `${file.path}: ${file.why}`).join('; ')}).` };
+        const named = [...leftOut, ...notPicked].map((file) => `${file.path}: ${file.why}`).join('; ');
+        return { kind: 'does-not-apply', why: `No template can be edited safely (${named}).` };
     }
 
-    let toEdit = [...editable.keys()];
-    if (toEdit.length > 1) {
-        if (chosen === undefined) return { kind: 'choose', what: 'More than one Pug layout has a body tag.', candidates: toEdit };
-        toEdit = toEdit.filter((candidate) => chosen.includes(candidate));
-        if (toEdit.length === 0) return { kind: 'does-not-apply', why: 'None of the layouts was chosen.' };
+    // Several layouts: a person says which. The pages of their own get the line whatever the answer.
+    let layoutsToEdit = layouts.filter((layout) => editable.has(layout));
+    if (layoutsToEdit.length > 1) {
+        if (chosen === undefined) return { kind: 'choose', what: 'More than one Pug layout has a body tag.', candidates: layoutsToEdit };
+        layoutsToEdit = layoutsToEdit.filter((candidate) => chosen.includes(candidate));
+        if (layoutsToEdit.length === 0 && !pages.some((page) => editable.has(page))) return { kind: 'does-not-apply', why: 'None of the layouts was chosen.' };
     }
-    return { kind: 'changes', changes: toEdit.flatMap((layout) => editable.get(layout) ?? []), packageName: null, leftOut, notPicked };
+    const toEdit = [...layoutsToEdit, ...pages.filter((page) => editable.has(page))].sort();
+    return { kind: 'changes', changes: toEdit.flatMap((template) => editable.get(template) ?? []), packageName: null, leftOut, notPicked };
 }
 
 /** Works out the change of one rule for the project in `folder`. `chosen` answers an earlier `choose`. */
@@ -266,7 +342,7 @@ export function planRule(rule: RuleName, folder: string, values: InstallValues, 
     switch (rule) {
         case 'html': return planHtml(folder, values);
         case 'react-vite': return planReactVite(folder, values);
-        case 'nextjs': return planNext(folder, values);
+        case 'nextjs': return planNext(folder, values, chosen);
         case 'astro': return planAstro(folder, values);
         case 'express-pug': return planExpressPug(folder, values, chosen);
     }

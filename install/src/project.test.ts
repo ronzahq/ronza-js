@@ -39,25 +39,52 @@ describe('what a project is built with', () => {
         expect(recognised(folder)).toEqual({ kind: 'rule', rule: 'nextjs' });
     });
 
-    it('names the frameworks it knows and does not edit, each with its guide', () => {
-        const cases: Array<[Record<string, string>, Record<string, string>, string, string]> = [
-            [{ vue: '3.5.0' }, { vite: '6.0.0' }, 'Vue', 'vue'],
-            [{ '@angular/core': '20.0.0' }, {}, 'Angular', 'angular'],
-            [{ nuxt: '4.0.0', vue: '3.5.0' }, {}, 'Nuxt', 'coding-assistant'],
-            [{ '@sveltejs/kit': '2.0.0', svelte: '5.0.0' }, { vite: '6.0.0' }, 'SvelteKit', 'coding-assistant'],
-            [{ '@remix-run/react': '2.0.0', react: '18.0.0' }, { vite: '6.0.0' }, 'Remix', 'coding-assistant'],
-            [{ gatsby: '5.0.0', react: '18.0.0' }, {}, 'Gatsby', 'coding-assistant'],
-            [{ react: '18.0.0', 'react-scripts': '5.0.0' }, {}, 'React', 'react'],
-            [{ svelte: '5.0.0' }, { vite: '6.0.0' }, 'Svelte', 'coding-assistant'],
+    it('names the frameworks it knows and does not edit, each with its guide and with its phrase written whole', () => {
+        const cases: Array<[Record<string, string>, Record<string, string>, string, string, string]> = [
+            [{ vue: '3.5.0' }, { vite: '6.0.0' }, 'Vue', 'a Vue app', 'vue'],
+            [{ '@angular/core': '20.0.0' }, {}, 'Angular', 'an Angular app', 'angular'],
+            [{ nuxt: '4.0.0', vue: '3.5.0' }, {}, 'Nuxt', 'a Nuxt app', 'coding-assistant'],
+            [{ '@sveltejs/kit': '2.0.0', svelte: '5.0.0' }, { vite: '6.0.0' }, 'SvelteKit', 'a SvelteKit app', 'coding-assistant'],
+            [{ '@remix-run/react': '2.0.0', react: '18.0.0' }, { vite: '6.0.0' }, 'Remix', 'a Remix app', 'coding-assistant'],
+            [{ gatsby: '5.0.0', react: '18.0.0' }, {}, 'Gatsby', 'a Gatsby site', 'coding-assistant'],
+            [{ react: '18.0.0', 'react-scripts': '5.0.0' }, {}, 'React', 'a React app', 'react'],
+            [{ svelte: '5.0.0' }, { vite: '6.0.0' }, 'Svelte', 'a Svelte app', 'coding-assistant'],
+            [{ 'ember-source': '5.0.0' }, {}, 'Ember', 'an Ember app', 'coding-assistant'],
         ];
-        for (const [dependencies, devDependencies, name, guide] of cases) {
-            expect(recognised(projectWith({ 'package.json': manifest(dependencies, devDependencies), 'index.html': '<body></body>' }))).toEqual({ kind: 'named', name, guide });
+        for (const [dependencies, devDependencies, name, phrase, guide] of cases) {
+            expect(recognised(projectWith({ 'package.json': manifest(dependencies, devDependencies), 'index.html': '<body></body>' }))).toEqual({ kind: 'named', name, phrase, guide });
         }
     });
 
-    it('names a Next.js app that has only a pages folder', () => {
-        const folder = projectWith({ 'package.json': manifest({ next: '14.0.0', react: '18.0.0' }), 'pages/index.js': 'export default function Home() {}\n' });
-        expect(recognised(folder)).toEqual({ kind: 'named', name: 'Next.js with a pages folder', guide: 'nextjs' });
+    it('names a Next.js app that has only a pages folder, or no app folder at all', () => {
+        const pages = projectWith({ 'package.json': manifest({ next: '14.0.0', react: '18.0.0' }), 'pages/index.js': 'export default function Home() {}\n' });
+        expect(recognised(pages)).toEqual({ kind: 'named', name: 'Next.js with a pages folder', phrase: 'a Next.js project with a pages folder', guide: 'nextjs' });
+        const neither = projectWith({ 'package.json': manifest({ next: '14.0.0', react: '18.0.0' }) });
+        expect(recognised(neither)).toEqual({ kind: 'named', name: 'Next.js', phrase: 'a Next.js project without an app folder', guide: 'nextjs' });
+    });
+
+    it('takes any Next.js project with an app folder for the Next.js rule, wherever its root layout is', () => {
+        const locale = projectWith({ 'package.json': manifest({ next: '16.0.0' }), 'app/[locale]/layout.jsx': 'export default function L({ children }) { return <html><body>{children}</body></html>; }\n' });
+        expect(recognised(locale)).toEqual({ kind: 'rule', rule: 'nextjs' });
+        const noLayout = projectWith({ 'package.json': manifest({ next: '16.0.0' }), 'src/app/page.tsx': 'export default function P() { return null; }\n' });
+        expect(recognised(noLayout)).toEqual({ kind: 'rule', rule: 'nextjs' });
+    });
+
+    it('names React Router in framework mode and TanStack Start, and never takes them for React with Vite', () => {
+        const frameworkMode = { kind: 'named', name: 'React Router', phrase: 'a React Router app in framework mode', guide: 'coding-assistant' };
+        expect(recognised(projectWith({ 'package.json': manifest({ react: '19.0.0', 'react-router': '7.9.0' }, { '@react-router/dev': '7.9.0', vite: '7.0.0' }), 'app/root.jsx': '' }))).toEqual(frameworkMode);
+        expect(recognised(projectWith({ 'package.json': manifest({ react: '19.0.0', 'react-router': '7.9.0' }, { vite: '7.0.0' }), 'react-router.config.ts': 'export default {};\n' }))).toEqual(frameworkMode);
+        const start = { kind: 'named', name: 'TanStack Start', phrase: 'a TanStack Start app', guide: 'coding-assistant' };
+        expect(recognised(projectWith({ 'package.json': manifest({ react: '19.0.0', '@tanstack/react-start': '1.0.0' }, { vite: '7.0.0' }) }))).toEqual(start);
+        expect(recognised(projectWith({ 'package.json': manifest({ react: '19.0.0', '@tanstack/start': '1.0.0' }, { vite: '7.0.0' }) }))).toEqual(start);
+    });
+
+    it('takes a project for React with Vite only when it has an index.html with a module script', () => {
+        const dependencies = manifest({ react: '19.0.0' }, { vite: '7.0.0' });
+        expect(recognised(projectWith({ 'package.json': dependencies, 'index.html': '<body><script type="module" src="/src/main.tsx"></script></body>', 'src/main.tsx': '' }))).toEqual({ kind: 'rule', rule: 'react-vite' });
+        const reactApp = { kind: 'named', name: 'React', phrase: 'a React app', guide: 'react' };
+        expect(recognised(projectWith({ 'package.json': dependencies, 'src/entry.client.tsx': '' }))).toEqual(reactApp);
+        expect(recognised(projectWith({ 'package.json': dependencies, 'index.html': '<body><div id="root"></div></body>' }))).toEqual(reactApp);
     });
 
     it('takes a folder of pages with tools but no framework in its package.json as plain HTML', () => {
@@ -71,29 +98,59 @@ describe('what a project is built with', () => {
     });
 
     it('reads a package.json that starts with a byte-order mark', () => {
-        const folder = projectWith({ 'package.json': `\uFEFF${manifest({ vite: '6.0.0', react: '18.0.0' })}`, 'index.html': '<body></body>' });
+        const folder = projectWith({ 'package.json': `\uFEFF${manifest({ vite: '6.0.0', react: '18.0.0' })}`, 'index.html': '<body><script type="module" src="/src/main.tsx"></script></body>' });
         expect(recognised(folder)).toEqual({ kind: 'rule', rule: 'react-vite' });
     });
 
     it('does not take a static-site generator\'s project for plain HTML pages', () => {
         const page = { 'index.html': '<body>\n</body>\n' };
-        const byDependency: Array<[string, string]> = [
-            ['@11ty/eleventy', 'Eleventy'], ['eleventy', 'Eleventy'], ['hexo', 'Hexo'], ['vitepress', 'VitePress'], ['vuepress', 'VuePress'],
-            ['@docusaurus/core', 'Docusaurus'], ['gatsby', 'Gatsby'], ['parcel', 'Parcel'],
+        const byDependency: Array<[string, string, string]> = [
+            ['@11ty/eleventy', 'Eleventy', 'an Eleventy site'], ['eleventy', 'Eleventy', 'an Eleventy site'], ['hexo', 'Hexo', 'a Hexo site'],
+            ['vitepress', 'VitePress', 'a VitePress site'], ['vuepress', 'VuePress', 'a VuePress site'], ['@docusaurus/core', 'Docusaurus', 'a Docusaurus site'],
+            ['gatsby', 'Gatsby', 'a Gatsby site'], ['parcel', 'Parcel', 'a project built with Parcel'],
+            ['html-includes', 'html-includes', 'a site built with html-includes'], ['posthtml', 'PostHTML', 'a site built with PostHTML'],
+            ['posthtml-include', 'PostHTML', 'a site built with PostHTML'], ['gulp-file-include', 'gulp-file-include', 'a site built with gulp-file-include'],
+            ['gulp-nunjucks', 'Nunjucks', 'a site built with Nunjucks'], ['nunjucks', 'Nunjucks', 'a site built with Nunjucks'], ['panini', 'Panini', 'a Panini site'],
+            ['handlebars', 'Handlebars', 'a site built with Handlebars'], ['pug', 'Pug', 'a site built with Pug'], ['pug-cli', 'Pug', 'a site built with Pug'],
+            ['metalsmith', 'Metalsmith', 'a Metalsmith site'],
         ];
-        for (const [dependency, name] of byDependency) {
-            expect(recognised(projectWith({ 'package.json': manifest({}, { [dependency]: '1.0.0' }), ...page })), dependency).toEqual({ kind: 'named', name, guide: 'coding-assistant' });
+        for (const [dependency, name, phrase] of byDependency) {
+            expect(recognised(projectWith({ 'package.json': manifest({}, { [dependency]: '1.0.0' }), ...page })), dependency).toEqual({ kind: 'named', name, phrase, guide: 'coding-assistant' });
         }
-        expect(recognised(projectWith({ '_config.yml': 'title: Acme\n', Gemfile: 'gem "jekyll"\n', ...page }))).toEqual({ kind: 'named', name: 'Jekyll', guide: 'coding-assistant' });
-        expect(recognised(projectWith({ 'hugo.toml': 'title = "Acme"\n', ...page }))).toEqual({ kind: 'named', name: 'Hugo', guide: 'coding-assistant' });
-        expect(recognised(projectWith({ 'hugo.yaml': 'title: Acme\n', ...page }))).toEqual({ kind: 'named', name: 'Hugo', guide: 'coding-assistant' });
-        expect(recognised(projectWith({ 'config.toml': 'title = "Acme"\n', 'layouts/index.html': '<body>\n</body>\n' }))).toEqual({ kind: 'named', name: 'Hugo', guide: 'coding-assistant' });
-        expect(recognised(projectWith({ 'config.toml': 'title = "Acme"\n', 'themes/plain/theme.toml': '', ...page }))).toEqual({ kind: 'named', name: 'Hugo', guide: 'coding-assistant' });
+        // A React app bundled with Parcel is still sent to the React guide, and Express with Pug keeps its own rule.
+        expect(recognised(projectWith({ 'package.json': manifest({ react: '18.0.0' }, { parcel: '2.0.0' }), ...page }))).toEqual({ kind: 'named', name: 'React', phrase: 'a React app', guide: 'react' });
+        expect(recognised(projectWith({ 'package.json': manifest({ express: '5.0.0', pug: '3.0.0' }), 'views/layout.pug': 'html\n  body\n' }))).toEqual({ kind: 'rule', rule: 'express-pug' });
+    });
+
+    it('knows a generator from the scripts of package.json too', () => {
+        const page = { 'index.html': '<body>\n</body>\n' };
+        const withScript = (script: string) => JSON.stringify({ name: 'a-project', scripts: { build: script, test: 'echo ok' } });
+        expect(recognised(projectWith({ 'package.json': withScript('zola build'), ...page }))).toEqual({ kind: 'named', name: 'Zola', phrase: 'a Zola site', guide: 'coding-assistant' });
+        expect(recognised(projectWith({ 'package.json': withScript('npx html-includes --src src --dest .'), ...page }))).toMatchObject({ kind: 'named', name: 'html-includes' });
+        expect(recognised(projectWith({ 'package.json': withScript('rm -rf public && hugo --minify'), ...page }))).toMatchObject({ kind: 'named', phrase: 'a Hugo site' });
+        expect(recognised(projectWith({ 'package.json': withScript('bundle exec jekyll build'), ...page }))).toMatchObject({ kind: 'named', phrase: 'a Jekyll site' });
+        // A word that only contains a generator's name is not one.
+        expect(recognised(projectWith({ 'package.json': withScript('node scripts/hugo-like.js && serve .'), ...page }))).toEqual({ kind: 'rule', rule: 'html' });
+    });
+
+    it('knows a Jekyll site and a Hugo site from their files', () => {
+        const page = { 'index.html': '<body>\n</body>\n' };
+        const jekyll = { kind: 'named', name: 'Jekyll', phrase: 'a Jekyll site', guide: 'coding-assistant' };
+        expect(recognised(projectWith({ '_config.yml': 'title: Acme\n', Gemfile: 'gem "jekyll"\n', ...page }))).toEqual(jekyll);
+        expect(recognised(projectWith({ '_config.yml': 'title: Acme\n', '_layouts/default.html': '<html><body>{{ content }}</body></html>', ...page }))).toEqual(jekyll);
+        expect(recognised(projectWith({ '_config.yaml': 'title: Acme\n', '_includes/head.html': '<meta charset="utf-8">', ...page }))).toEqual(jekyll);
+        expect(recognised(projectWith({ '_config.yml': 'title: Acme\n', '_posts/2026-01-01-hello.md': '# Hello\n', ...page }))).toEqual(jekyll);
+        const hugo = { kind: 'named', name: 'Hugo', phrase: 'a Hugo site', guide: 'coding-assistant' };
+        expect(recognised(projectWith({ 'hugo.toml': 'title = "Acme"\n', ...page }))).toEqual(hugo);
+        expect(recognised(projectWith({ 'hugo.yaml': 'title: Acme\n', ...page }))).toEqual(hugo);
+        expect(recognised(projectWith({ 'theme.toml': 'name = "Plain"\n', 'layouts/baseof.html': '<html><body>{{ block "main" . }}{{ end }}</body></html>' }))).toEqual(hugo);
+        expect(recognised(projectWith({ 'layouts/_default/baseof.html': '<html><body>{{ block "main" . }}{{ end }}</body></html>', ...page }))).toEqual(hugo);
+        expect(recognised(projectWith({ 'config.toml': 'title = "Acme"\n', 'layouts/index.html': '<body>\n</body>\n' }))).toEqual(hugo);
+        expect(recognised(projectWith({ 'config.yaml': 'title: Acme\n', 'archetypes/default.md': '---\n---\n', ...page }))).toEqual(hugo);
+        expect(recognised(projectWith({ 'config.toml': 'title = "Acme"\n', 'themes/plain/theme.toml': '', ...page }))).toEqual(hugo);
         // A config.toml or a _config.yml alone is anybody's file.
         expect(recognised(projectWith({ 'config.toml': 'title = "Acme"\n', ...page }))).toEqual({ kind: 'rule', rule: 'html' });
         expect(recognised(projectWith({ '_config.yml': 'title: Acme\n', ...page }))).toEqual({ kind: 'rule', rule: 'html' });
-        // A React app bundled with Parcel is still sent to the React guide.
-        expect(recognised(projectWith({ 'package.json': manifest({ react: '18.0.0' }, { parcel: '2.0.0' }), ...page }))).toEqual({ kind: 'named', name: 'React', guide: 'react' });
     });
 
     it('says so when package.json cannot be read', () => {

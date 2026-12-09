@@ -29,6 +29,8 @@ export interface Project {
     readonly hasManifest: boolean;
     /** Every name under dependencies and devDependencies of package.json. */
     readonly dependencyNames: ReadonlySet<string>;
+    /** The words of the commands under scripts of package.json (`zola`, `build`, `--minify`): a generator may be named only there. */
+    readonly scriptWords: ReadonlySet<string>;
 }
 
 export type ProjectReading =
@@ -37,14 +39,14 @@ export type ProjectReading =
 
 export type Recognition =
     | { readonly kind: 'rule'; readonly rule: RuleName }
-    /** Known by name, with a guide, and not edited by this version. */
-    | { readonly kind: 'named'; readonly name: string; readonly guide: GuideSlug }
+    /** Known by name, with a guide, and not edited by this version. `phrase` is how it is said in a sentence: "an Angular app". */
+    | { readonly kind: 'named'; readonly name: string; readonly phrase: string; readonly guide: GuideSlug }
     | { readonly kind: 'unknown' };
 
 export function readProject(folder: string): ProjectReading {
     if (!isFolder(folder)) return { ok: false, problem: `${folder} is not a folder.` };
     const manifestFile = path.join(folder, 'package.json');
-    if (!isFile(manifestFile)) return { ok: true, project: { folder, hasManifest: false, dependencyNames: new Set() } };
+    if (!isFile(manifestFile)) return { ok: true, project: { folder, hasManifest: false, dependencyNames: new Set(), scriptWords: new Set() } };
     let manifest: unknown;
     try {
         manifest = parseJson(readFileSync(manifestFile, 'utf8'));
@@ -56,113 +58,183 @@ export function readProject(folder: string): ProjectReading {
         const dependencies = (manifest as Record<string, unknown> | null)?.[field];
         if (dependencies && typeof dependencies === 'object') for (const name of Object.keys(dependencies)) dependencyNames.add(name);
     }
-    return { ok: true, project: { folder, hasManifest: true, dependencyNames } };
+    const scriptWords = new Set<string>();
+    const scripts = (manifest as Record<string, unknown> | null)?.scripts;
+    if (scripts && typeof scripts === 'object') {
+        for (const command of Object.values(scripts)) {
+            if (typeof command !== 'string') continue;
+            // Each word of the command, and for a path its last part: `node_modules/.bin/eleventy` is `eleventy`.
+            for (const word of command.split(/[^A-Za-z0-9@/._-]+/)) scriptWords.add(word.slice(word.lastIndexOf('/') + 1));
+        }
+    }
+    return { ok: true, project: { folder, hasManifest: true, dependencyNames, scriptWords } };
 }
 
-const LAYOUT_EXTENSIONS = ['tsx', 'jsx', 'js'] as const;
+/** The app folder of a Next.js project, as a project path: `app`, or else `src/app`. Null when it has neither. */
+export function nextAppFolder(folder: string): string | null {
+    return ['app', 'src/app'].find((appFolder) => isFolder(path.join(folder, appFolder))) ?? null;
+}
 
-/** The root layouts of a Next.js app folder, as project paths: those of `app/`, or else those of `src/app/`. */
-export function nextRootLayouts(folder: string): string[] {
-    for (const appFolder of ['app', 'src/app']) {
-        const layouts = LAYOUT_EXTENSIONS.map((extension) => `${appFolder}/layout.${extension}`).filter((layout) => isFile(path.join(folder, layout)));
-        if (layouts.length > 0) return layouts;
-    }
-    return [];
+/** Every layout file under the app folder of a Next.js project, at any depth, as project paths. */
+export function nextLayouts(folder: string): string[] {
+    const appFolder = nextAppFolder(folder);
+    if (appFolder === null) return [];
+    return listFiles(folder, appFolder, { depth: 10, keep: (name) => /^layout\.(tsx|jsx|js|ts)$/.test(name), atMost: 2000 });
 }
 
 /** Tools that build a website into a folder. With one of them in package.json, `public` is input or output of a build, not a folder of pages. */
 const BUILD_TOOLS = ['vite', 'webpack', 'webpack-cli', 'rollup', 'esbuild', 'snowpack', 'gulp', 'grunt', '@rspack/core', 'parcel', 'parcel-bundler'];
 
-/** Static-site generators known by a package. Their pages are made from templates, so a page is never edited. */
-const GENERATOR_PACKAGES: ReadonlyArray<{ readonly packages: readonly string[]; readonly name: string }> = [
-    { packages: ['@11ty/eleventy', 'eleventy'], name: 'Eleventy' },
-    { packages: ['hexo'], name: 'Hexo' },
-    { packages: ['vitepress'], name: 'VitePress' },
-    { packages: ['vuepress', '@vuepress/core'], name: 'VuePress' },
-    { packages: ['@docusaurus/core'], name: 'Docusaurus' },
-    { packages: ['gatsby'], name: 'Gatsby' },
-    { packages: ['hugo-bin', 'hugo-extended'], name: 'Hugo' },
-    { packages: ['parcel', 'parcel-bundler'], name: 'Parcel' },
+interface Generator {
+    /** Packages that name it among the dependencies. */
+    readonly packages: readonly string[];
+    /** Commands that name it in the scripts of package.json. */
+    readonly commands: readonly string[];
+    readonly name: string;
+    /** How it is said in a sentence. */
+    readonly phrase: string;
+    /** Not this generator when the project also has this package (Pug with Express is a server's templates, not a generator's). */
+    readonly unlessWith?: string;
+}
+
+/**
+ * Static-site generators and include tools, known by a package or by a command. Their pages are made from templates
+ * or pieces, so a page in the folder is never where the line goes.
+ */
+const GENERATORS: readonly Generator[] = [
+    { packages: ['@11ty/eleventy', 'eleventy'], commands: ['eleventy'], name: 'Eleventy', phrase: 'an Eleventy site' },
+    { packages: ['hexo'], commands: ['hexo'], name: 'Hexo', phrase: 'a Hexo site' },
+    { packages: ['vitepress'], commands: ['vitepress'], name: 'VitePress', phrase: 'a VitePress site' },
+    { packages: ['vuepress', '@vuepress/core'], commands: ['vuepress'], name: 'VuePress', phrase: 'a VuePress site' },
+    { packages: ['@docusaurus/core'], commands: ['docusaurus'], name: 'Docusaurus', phrase: 'a Docusaurus site' },
+    { packages: ['gatsby'], commands: ['gatsby'], name: 'Gatsby', phrase: 'a Gatsby site' },
+    { packages: ['hugo-bin', 'hugo-extended'], commands: ['hugo'], name: 'Hugo', phrase: 'a Hugo site' },
+    { packages: [], commands: ['jekyll'], name: 'Jekyll', phrase: 'a Jekyll site' },
+    { packages: [], commands: ['zola'], name: 'Zola', phrase: 'a Zola site' },
+    { packages: ['metalsmith'], commands: ['metalsmith'], name: 'Metalsmith', phrase: 'a Metalsmith site' },
+    { packages: ['panini'], commands: ['panini'], name: 'Panini', phrase: 'a Panini site' },
+    { packages: ['html-includes'], commands: ['html-includes'], name: 'html-includes', phrase: 'a site built with html-includes' },
+    { packages: ['posthtml', 'posthtml-include', 'posthtml-cli'], commands: ['posthtml'], name: 'PostHTML', phrase: 'a site built with PostHTML' },
+    { packages: ['gulp-file-include'], commands: [], name: 'gulp-file-include', phrase: 'a site built with gulp-file-include' },
+    { packages: ['gulp-nunjucks', 'gulp-nunjucks-render', 'nunjucks'], commands: ['nunjucks'], name: 'Nunjucks', phrase: 'a site built with Nunjucks' },
+    { packages: ['handlebars'], commands: [], name: 'Handlebars', phrase: 'a site built with Handlebars' },
+    { packages: ['pug', 'pug-cli'], commands: ['pug'], name: 'Pug', phrase: 'a site built with Pug', unlessWith: 'express' },
+    { packages: ['parcel', 'parcel-bundler'], commands: ['parcel'], name: 'Parcel', phrase: 'a project built with Parcel' },
 ];
 
 /**
- * The static-site generator this project is built with, or null. Known by a package (above), or by its files:
- * Jekyll is `_config.yml` beside a `Gemfile`; Hugo is `hugo.toml`, `hugo.yaml`, `hugo.yml` or `hugo.json`, or a
- * `config.toml` beside a `themes` or a `layouts` folder.
+ * The static-site generator or include tool this project is built with, or null. Known by a package or a command
+ * (above), or by its files. Jekyll: `_config.yml` or `_config.yaml` beside a `Gemfile` or any of `_layouts`,
+ * `_includes`, `_posts`. Hugo: `hugo.toml`, `hugo.yaml`, `hugo.yml` or `hugo.json`; or `theme.toml`; or
+ * `config.toml` or `config.yaml` beside `layouts`, `archetypes` or `themes`; or a `layouts` folder that holds
+ * `baseof.html`.
  */
-export function staticSiteGenerator(project: Project): string | null {
-    const byPackage = GENERATOR_PACKAGES.find((generator) => generator.packages.some((name) => project.dependencyNames.has(name)));
-    if (byPackage) return byPackage.name;
+export function staticSiteGenerator(project: Project): { readonly name: string; readonly phrase: string } | null {
+    const known = GENERATORS.find((generator) => (generator.unlessWith === undefined || !project.dependencyNames.has(generator.unlessWith))
+        && (generator.packages.some((name) => project.dependencyNames.has(name)) || generator.commands.some((command) => project.scriptWords.has(command))));
+    if (known) return { name: known.name, phrase: known.phrase };
     const has = (name: string) => existsSync(path.join(project.folder, name));
-    if ((has('_config.yml') || has('_config.yaml')) && has('Gemfile')) return 'Jekyll';
-    if (['hugo.toml', 'hugo.yaml', 'hugo.yml', 'hugo.json'].some(has)) return 'Hugo';
-    if (has('config.toml') && (isFolder(path.join(project.folder, 'themes')) || isFolder(path.join(project.folder, 'layouts')))) return 'Hugo';
-    return null;
+    const hasFolder = (name: string) => isFolder(path.join(project.folder, name));
+    if ((has('_config.yml') || has('_config.yaml')) && (has('Gemfile') || ['_layouts', '_includes', '_posts'].some(hasFolder))) return { name: 'Jekyll', phrase: 'a Jekyll site' };
+    const isHugo = ['hugo.toml', 'hugo.yaml', 'hugo.yml', 'hugo.json', 'theme.toml'].some(has)
+        || ((has('config.toml') || has('config.yaml')) && ['layouts', 'archetypes', 'themes'].some(hasFolder))
+        || has('layouts/baseof.html') || has('layouts/_default/baseof.html');
+    return isHugo ? { name: 'Hugo', phrase: 'a Hugo site' } : null;
 }
 
 const HTML_PAGE = /\.html?$/i;
 
+/** The most pages the plain-HTML rule changes in one run. */
+export const MOST_HTML_PAGES = 300;
+
 /**
- * The HTML pages of a plain website: in the folder and one level down. At most 51 are listed, so that "more than
- * 50" can be told. Left out, because a build writes them: the usual output folders, `public` when package.json
- * names a build tool or a generator, and, inside a git repository, every page that git ignores.
+ * The `.html` files of a plain website, at every depth. Left out, because a build writes them: the usual output
+ * folders, `public` when package.json names a build tool or a generator, and, inside a git repository, every file
+ * that git ignores. Which of them are whole pages is for the rule to say.
  */
 export function htmlPages(project: Project): string[] {
     const hasBuildTool = BUILD_TOOLS.some((name) => project.dependencyNames.has(name)) || staticSiteGenerator(project) !== null;
     const pages = listFiles(project.folder, '.', {
-        depth: 1,
+        depth: 12,
         keep: (name) => HTML_PAGE.test(name),
-        atMost: 51,
+        atMost: 5000,
         alsoSkip: hasBuildTool ? new Set(['public']) : undefined,
     });
     const notIgnored = filesGitDoesNotIgnore(project.folder, ['*.html', '*.htm', '*.HTML', '*.HTM']);
     return notIgnored === null ? pages : pages.filter((page) => notIgnored.has(page));
 }
 
+interface NamedFramework {
+    readonly packages: readonly string[];
+    readonly name: string;
+    /** How it is said in a sentence, article included: "an Angular app". */
+    readonly phrase: string;
+    readonly guide: GuideSlug;
+}
+
 /** Frameworks this version names and sends to a guide. The first match wins, so the more specific ones come first. */
-const NAMED_FRAMEWORKS: ReadonlyArray<{ readonly packages: readonly string[]; readonly name: string; readonly guide: GuideSlug }> = [
-    { packages: ['nuxt', 'nuxt3'], name: 'Nuxt', guide: 'coding-assistant' },
-    { packages: ['@sveltejs/kit'], name: 'SvelteKit', guide: 'coding-assistant' },
-    { packages: ['@remix-run/react', '@remix-run/dev', '@remix-run/node'], name: 'Remix', guide: 'coding-assistant' },
-    { packages: ['gatsby'], name: 'Gatsby', guide: 'coding-assistant' },
+const NAMED_FRAMEWORKS: readonly NamedFramework[] = [
+    { packages: ['nuxt', 'nuxt3'], name: 'Nuxt', phrase: 'a Nuxt app', guide: 'coding-assistant' },
+    { packages: ['@sveltejs/kit'], name: 'SvelteKit', phrase: 'a SvelteKit app', guide: 'coding-assistant' },
+    { packages: ['@remix-run/react', '@remix-run/dev', '@remix-run/node'], name: 'Remix', phrase: 'a Remix app', guide: 'coding-assistant' },
+    // Built with React and Vite, and not a page with a module script: the framework owns the document.
+    { packages: ['@react-router/dev'], name: 'React Router', phrase: 'a React Router app in framework mode', guide: 'coding-assistant' },
+    { packages: ['@tanstack/react-start', '@tanstack/start'], name: 'TanStack Start', phrase: 'a TanStack Start app', guide: 'coding-assistant' },
+    { packages: ['gatsby'], name: 'Gatsby', phrase: 'a Gatsby site', guide: 'coding-assistant' },
     // Before Vue and React: these are built with one of them.
-    { packages: ['@docusaurus/core'], name: 'Docusaurus', guide: 'coding-assistant' },
-    { packages: ['vitepress'], name: 'VitePress', guide: 'coding-assistant' },
-    { packages: ['vuepress', '@vuepress/core'], name: 'VuePress', guide: 'coding-assistant' },
-    { packages: ['@angular/core'], name: 'Angular', guide: 'angular' },
-    { packages: ['vue'], name: 'Vue', guide: 'vue' },
+    { packages: ['@docusaurus/core'], name: 'Docusaurus', phrase: 'a Docusaurus site', guide: 'coding-assistant' },
+    { packages: ['vitepress'], name: 'VitePress', phrase: 'a VitePress site', guide: 'coding-assistant' },
+    { packages: ['vuepress', '@vuepress/core'], name: 'VuePress', phrase: 'a VuePress site', guide: 'coding-assistant' },
+    { packages: ['@angular/core'], name: 'Angular', phrase: 'an Angular app', guide: 'angular' },
+    { packages: ['vue'], name: 'Vue', phrase: 'a Vue app', guide: 'vue' },
 ];
 
 /** Frameworks that come after the Vite and React rule: a project with one of these is not a folder of plain pages. */
-const OTHER_FRAMEWORKS: ReadonlyArray<{ readonly packages: readonly string[]; readonly name: string; readonly guide: GuideSlug }> = [
-    { packages: ['react', 'react-dom'], name: 'React', guide: 'react' },
-    { packages: ['svelte'], name: 'Svelte', guide: 'coding-assistant' },
-    { packages: ['solid-js'], name: 'Solid', guide: 'coding-assistant' },
-    { packages: ['preact'], name: 'Preact', guide: 'coding-assistant' },
-    { packages: ['@builder.io/qwik'], name: 'Qwik', guide: 'coding-assistant' },
-    { packages: ['ember-source'], name: 'Ember', guide: 'coding-assistant' },
+const OTHER_FRAMEWORKS: readonly NamedFramework[] = [
+    { packages: ['react', 'react-dom'], name: 'React', phrase: 'a React app', guide: 'react' },
+    { packages: ['svelte'], name: 'Svelte', phrase: 'a Svelte app', guide: 'coding-assistant' },
+    { packages: ['solid-js'], name: 'Solid', phrase: 'a Solid app', guide: 'coding-assistant' },
+    { packages: ['preact'], name: 'Preact', phrase: 'a Preact app', guide: 'coding-assistant' },
+    { packages: ['@builder.io/qwik'], name: 'Qwik', phrase: 'a Qwik app', guide: 'coding-assistant' },
+    { packages: ['ember-source'], name: 'Ember', phrase: 'an Ember app', guide: 'coding-assistant' },
 ];
+
+const REACT_ROUTER_CONFIG = ['ts', 'js', 'mjs', 'mts', 'cjs'].map((extension) => `react-router.config.${extension}`);
+
+/** True when the project's index.html loads a module script: the page a Vite app starts from. */
+function hasAPageWithAModuleScript(folder: string): boolean {
+    const page = readText(path.join(folder, 'index.html'));
+    return page !== null && /<script\b[^>]*\btype\s*=\s*["']?module\b/i.test(page);
+}
 
 export function recognise(project: Project): Recognition {
     const has = (name: string) => project.dependencyNames.has(name);
-    const firstOf = (list: typeof NAMED_FRAMEWORKS) => list.find((framework) => framework.packages.some(has));
+    const firstOf = (list: readonly NamedFramework[]) => list.find((framework) => framework.packages.some(has));
+    const named = (framework: { name: string; phrase: string; guide?: GuideSlug }): Recognition => (
+        { kind: 'named', name: framework.name, phrase: framework.phrase, guide: framework.guide ?? 'coding-assistant' }
+    );
 
     if (has('next')) {
-        if (nextRootLayouts(project.folder).length > 0) return { kind: 'rule', rule: 'nextjs' };
+        // Any app folder goes to the rule, which finds the root layout or says in a sentence why it cannot.
+        if (nextAppFolder(project.folder) !== null) return { kind: 'rule', rule: 'nextjs' };
         const hasPagesFolder = isFolder(path.join(project.folder, 'pages')) || isFolder(path.join(project.folder, 'src', 'pages'));
-        return { kind: 'named', name: hasPagesFolder ? 'Next.js with a pages folder' : 'Next.js', guide: 'nextjs' };
+        return hasPagesFolder
+            ? named({ name: 'Next.js with a pages folder', phrase: 'a Next.js project with a pages folder', guide: 'nextjs' })
+            : named({ name: 'Next.js', phrase: 'a Next.js project without an app folder', guide: 'nextjs' });
     }
     // Before the named ones: an Astro site may use Vue or React components and is still an Astro site.
     if (has('astro')) return { kind: 'rule', rule: 'astro' };
-    const named = firstOf(NAMED_FRAMEWORKS);
-    if (named) return { kind: 'named', name: named.name, guide: named.guide };
-    if (has('vite') && has('react')) return { kind: 'rule', rule: 'react-vite' };
+    const framework = firstOf(NAMED_FRAMEWORKS);
+    if (framework) return named(framework);
+    if (REACT_ROUTER_CONFIG.some((file) => isFile(path.join(project.folder, file)))) return named({ name: 'React Router', phrase: 'a React Router app in framework mode' });
+    // Vite and React, and a page that starts the app: without that page it is some other kind of React app.
+    if (has('vite') && has('react') && hasAPageWithAModuleScript(project.folder)) return { kind: 'rule', rule: 'react-vite' };
     const other = firstOf(OTHER_FRAMEWORKS);
-    if (other) return { kind: 'named', name: other.name, guide: other.guide };
+    if (other) return named(other);
     if (has('express') && has('pug')) return { kind: 'rule', rule: 'express-pug' };
     // A static-site generator makes its pages from templates: the pages in the folder are not where the line goes.
     const generator = staticSiteGenerator(project);
-    if (generator !== null) return { kind: 'named', name: generator, guide: 'coding-assistant' };
+    if (generator !== null) return named(generator);
     if (htmlPages(project).length > 0) return { kind: 'rule', rule: 'html' };
     return { kind: 'unknown' };
 }

@@ -25,6 +25,9 @@ function changesOf(plan: RulePlan): readonly FileChange[] {
     return plan.changes;
 }
 
+/** The smallest whole page: a doctype, an html element and a body. */
+const PAGE = '<!doctype html>\n<html>\n<body>\n</body>\n</html>\n';
+
 function write(folder: string, relativePath: string, content: string): void {
     mkdirSync(path.dirname(path.join(folder, relativePath)), { recursive: true });
     writeFileSync(path.join(folder, relativePath), content);
@@ -94,15 +97,14 @@ describe('plain HTML', () => {
         for (const change of changesOf(plan)) expect(change.after).toContain(`${TEST_CENTER_LINE}\n`);
     });
 
-    it('leaves out and names a page without exactly one closing body tag, and looks no deeper than one level', () => {
+    it('leaves out and names a page without exactly one closing body tag, and stays out of build output', () => {
         const folder = copyOfTestProject('html');
         write(folder, 'part.html', fixture('html/no-closing-body.html'));
         write(folder, 'two.html', fixture('html/two-bodies.html'));
-        write(folder, 'pages/deep/deeper.html', '<body>\n</body>\n');
-        write(folder, 'node_modules/thing/index.html', '<body>\n</body>\n');
-        write(folder, 'dist/index.html', '<body>\n</body>\n');
-        write(folder, 'build/index.html', '<body>\n</body>\n');
-        write(folder, '.cache/index.html', '<body>\n</body>\n');
+        write(folder, 'node_modules/thing/index.html', PAGE);
+        write(folder, 'dist/index.html', PAGE);
+        write(folder, 'build/index.html', PAGE);
+        write(folder, '.cache/index.html', PAGE);
         const plan = planRule('html', folder, values());
         expect(changesOf(plan).map((change) => change.path)).toEqual(['about.html', 'index.html', 'pages/contact.html']);
         expect(plan).toMatchObject({
@@ -113,6 +115,90 @@ describe('plain HTML', () => {
         });
     });
 
+    it('finds the pages at every depth', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'index.html', PAGE);
+        write(folder, 'pages/about.html', PAGE);
+        write(folder, 'pages/blog/post.html', PAGE);
+        write(folder, 'pages/blog/2026/january/first.html', PAGE);
+        const changes = changesOf(planRule('html', folder, values()));
+        expect(changes.map((change) => change.path)).toEqual(['index.html', 'pages/about.html', 'pages/blog/2026/january/first.html', 'pages/blog/post.html']);
+        for (const change of changes) expect(change.after).toBe(`<!doctype html>\n<html>\n<body>\n${TEST_LINE}\n</body>\n</html>\n`);
+    });
+
+    it('handles a hand-written website of more than 50 pages, up to 300', () => {
+        const folder = emptyTemporaryFolder();
+        for (let index = 0; index < 120; index += 1) write(folder, `articles/${index % 7}/page-${index}.html`, PAGE);
+        const plan = planRule('html', folder, values());
+        expect(changesOf(plan)).toHaveLength(120);
+        expect(plan).toMatchObject({ leftOut: [] });
+    });
+
+    it('past 300 pages, changes the first 300 and names every one of the rest', () => {
+        const folder = emptyTemporaryFolder();
+        for (let index = 0; index < 304; index += 1) write(folder, `page-${String(index).padStart(3, '0')}.html`, PAGE);
+        const plan = planRule('html', folder, values());
+        expect(changesOf(plan)).toHaveLength(300);
+        expect(plan).toMatchObject({
+            leftOut: ['page-300.html', 'page-301.html', 'page-302.html', 'page-303.html'].map((file) => ({ path: file, why: 'it is past the 300 pages the installer changes in one run' })),
+        });
+    });
+
+    it('takes only whole documents for pages: a piece with a body but no html element is not one, and is not named', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'index.html', PAGE);
+        write(folder, 'src/_body.html', '  <body>\n    <h1>Built</h1>\n  </body>\n');
+        write(folder, 'src/_head.html', '  <head>\n    <title>Built</title>\n  </head>\n');
+        write(folder, 'partials/card.html', '<div class="card"></div>\n');
+        write(folder, 'old/frameset.html', '<html>\n<frameset cols="50%,50%"></frameset>\n</html>\n');
+        const plan = planRule('html', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['index.html']);
+        expect(plan).toMatchObject({ leftOut: [], notPicked: [] });
+    });
+
+    it('leaves out and names an AMP page', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'index.html', PAGE);
+        write(folder, 'amp/index.html', '<!doctype html>\n<html lang="en" amp>\n<head></head>\n<body>\n</body>\n</html>\n');
+        write(folder, 'amp/bolt.html', '<!doctype html>\n<html \u26a1 lang="en">\n<head></head>\n<body>\n</body>\n</html>\n');
+        const plan = planRule('html', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['index.html']);
+        expect(plan).toMatchObject({
+            leftOut: [
+                { path: 'amp/bolt.html', why: 'an AMP page cannot carry this script' },
+                { path: 'amp/index.html', why: 'an AMP page cannot carry this script' },
+            ],
+        });
+    });
+
+    it('leaves out and names a page that holds a generator\'s template syntax', () => {
+        const folder = emptyTemporaryFolder();
+        const templated = (inside: string) => `<!doctype html>\n<html>\n<head></head>\n<body>\n${inside}\n</body>\n</html>\n`;
+        write(folder, 'index.html', PAGE);
+        write(folder, 'a.html', templated('{{ content }}'));
+        write(folder, 'b.html', templated('{% include "nav.html" %}'));
+        write(folder, 'c.html', templated('<%= title %>'));
+        write(folder, 'd.html', templated('@@include("nav.html")'));
+        write(folder, 'e.html', templated('<include src="nav.html"></include>'));
+        write(folder, 'f.html', `---\nlayout: default\n---\n${templated('<h1>Home</h1>')}`);
+        write(folder, 'g.html', '<!doctype html>\n<html>\n  ${require("./_head.html")}\n<body>\n</body>\n</html>\n');
+        // The same signs inside a script are that script's own business: a template it fills in the browser.
+        write(folder, 'h.html', templated('<script type="text/x-template"><p>{{ name }}</p></script>'));
+        const plan = planRule('html', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['h.html', 'index.html']);
+        expect(plan.kind === 'changes' ? plan.leftOut.map((file) => file.path) : []).toEqual(['a.html', 'b.html', 'c.html', 'd.html', 'e.html', 'f.html', 'g.html']);
+        expect(plan.kind === 'changes' ? plan.leftOut[0].why : '').toBe('it is a template of a site generator, not a plain page');
+    });
+
+    it('does not apply when every page is a generator\'s template', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'layouts/base.html', '<!doctype html>\n<html>\n<head>\n    {{ partial "head.html" . }}\n</head>\n<body>\n    {{ block "main" . }}{{ end }}\n</body>\n</html>\n');
+        write(folder, 'index.html', '---\nlayout: default\n---\n<h1>Home</h1>\n');
+        const plan = planRule('html', folder, values());
+        expect(plan).toMatchObject({ kind: 'does-not-apply' });
+        expect(plan.kind === 'does-not-apply' ? plan.why : '').toContain('template');
+    });
+
     it('does not name a piece of a page that has no body tag at all: it is not a page', () => {
         const folder = copyOfTestProject('html');
         write(folder, 'header.html', '<header>\n    <a href="index.html">Acme Coffee</a>\n</header>\n');
@@ -121,10 +207,10 @@ describe('plain HTML', () => {
 
     it('inside a git repository, leaves the pages that git ignores alone: they are made by a build', () => {
         const folder = realpathSync(emptyTemporaryFolder());
-        write(folder, 'index.html', '<body>\n</body>\n');
-        write(folder, 'pages/about.html', '<body>\n</body>\n');
-        write(folder, 'generated/index.html', '<body>\n</body>\n');
-        write(folder, 'preview.html', '<body>\n</body>\n');
+        write(folder, 'index.html', PAGE);
+        write(folder, 'pages/about.html', PAGE);
+        write(folder, 'generated/index.html', PAGE);
+        write(folder, 'preview.html', PAGE);
         write(folder, '.gitignore', 'generated/\npreview.html\n');
         execFileSync('git', ['init', '--quiet'], { cwd: folder, stdio: 'ignore' });
         // Not committed and not even added: a page git does not ignore counts, tracked or new.
@@ -133,9 +219,9 @@ describe('plain HTML', () => {
 
     it('leaves the usual output folders alone, and public too when the project has a build tool', () => {
         const folder = emptyTemporaryFolder();
-        write(folder, 'index.html', '<body>\n</body>\n');
-        for (const output of ['_site', 'storybook-static', '.output', '.vercel', '.netlify']) write(folder, `${output}/index.html`, '<body>\n</body>\n');
-        write(folder, 'public/landing.html', '<body>\n</body>\n');
+        write(folder, 'index.html', PAGE);
+        for (const output of ['_site', 'storybook-static', '.output', '.vercel', '.netlify']) write(folder, `${output}/index.html`, PAGE);
+        write(folder, 'public/landing.html', PAGE);
         expect(changesOf(planRule('html', folder, values())).map((change) => change.path)).toEqual(['index.html', 'public/landing.html']);
         write(folder, 'package.json', JSON.stringify({ devDependencies: { webpack: '5.0.0' } }));
         expect(changesOf(planRule('html', folder, values())).map((change) => change.path)).toEqual(['index.html']);
@@ -144,21 +230,18 @@ describe('plain HTML', () => {
     it('does not apply to the project of a static-site generator, even when asked for by name', () => {
         const eleventy = emptyTemporaryFolder();
         write(eleventy, 'package.json', JSON.stringify({ devDependencies: { '@11ty/eleventy': '3.0.0' } }));
-        write(eleventy, 'index.html', '<body>\n</body>\n');
+        write(eleventy, 'index.html', PAGE);
         expect(planRule('html', eleventy, values())).toMatchObject({ kind: 'does-not-apply' });
         const jekyll = emptyTemporaryFolder();
         write(jekyll, '_config.yml', 'title: Acme\n');
         write(jekyll, 'Gemfile', 'gem "jekyll"\n');
-        write(jekyll, 'index.html', '<body>\n</body>\n');
+        write(jekyll, 'index.html', PAGE);
         const plan = planRule('html', jekyll, values());
         expect(plan).toMatchObject({ kind: 'does-not-apply' });
         expect(plan.kind === 'does-not-apply' ? plan.why : '').toContain('Jekyll');
     });
 
-    it('does not apply to a folder with more than 50 pages, or with no page it can edit', () => {
-        const many = emptyTemporaryFolder();
-        for (let index = 0; index < 51; index += 1) write(many, `page-${index}.html`, '<body>\n</body>\n');
-        expect(planRule('html', many, values())).toMatchObject({ kind: 'does-not-apply' });
+    it('does not apply to a folder with no page it can edit', () => {
         const none = emptyTemporaryFolder();
         write(none, 'part.html', fixture('html/no-closing-body.html'));
         expect(planRule('html', none, values())).toMatchObject({ kind: 'does-not-apply' });
@@ -237,6 +320,46 @@ describe('Next.js with an app folder', () => {
         expect(changes[1].after).toContain(`\treturn <RonzaWidget agentKey="${TEST_KEY}" channel="center" />\n`);
     });
 
+    const LOCALE_LAYOUT = 'export default function LocaleLayout({ children, params }) {\n  return (\n    <html lang="en">\n      <body>{children}</body>\n    </html>\n  );\n}\n';
+
+    it('finds the root layout by the html element it renders, in whatever folder of the app it is', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', '{"dependencies":{"next":"16.0.0"}}');
+        write(folder, 'app/[locale]/layout.jsx', LOCALE_LAYOUT);
+        write(folder, 'app/[locale]/page.jsx', 'export default function Page() {\n  return <h1>Home</h1>;\n}\n');
+        write(folder, 'app/[locale]/account/layout.jsx', 'export default function AccountLayout({ children }) {\n  return <section>{children}</section>;\n}\n');
+        const changes = changesOf(planRule('nextjs', folder, values()));
+        expect(changes.map((change) => change.path)).toEqual(['app/[locale]/layout.jsx', 'app/[locale]/ronza-chat.jsx']);
+        expect(changes[0].after).toBe(`import { RonzaChat } from './ronza-chat';\n\n${LOCALE_LAYOUT.replace('<body>{children}</body>', '<body>{children}<RonzaChat /></body>')}`);
+        expect(changes[1].before).toBeNull();
+    });
+
+    it('prefers nothing when route groups have a root layout each: it names them, and edits the ones that are chosen', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'src/app/(shop)/layout.tsx', LOCALE_LAYOUT);
+        write(folder, 'src/app/(admin)/layout.tsx', LOCALE_LAYOUT.replace('LocaleLayout', 'AdminLayout'));
+        write(folder, 'src/app/(admin)/users/layout.tsx', 'export default function UsersLayout({ children }: { children: React.ReactNode }) {\n  return <div>{children}</div>;\n}\n');
+        expect(planRule('nextjs', folder, values())).toEqual({
+            kind: 'choose',
+            what: 'More than one layout under the app folder renders the html element (route groups with a root layout each).',
+            candidates: ['src/app/(admin)/layout.tsx', 'src/app/(shop)/layout.tsx'],
+        });
+        const one = changesOf(planRule('nextjs', folder, values(), ['src/app/(shop)/layout.tsx']));
+        expect(one.map((change) => change.path)).toEqual(['src/app/(shop)/layout.tsx', 'src/app/(shop)/ronza-chat.tsx']);
+        const both = changesOf(planRule('nextjs', folder, values(), ['src/app/(admin)/layout.tsx', 'src/app/(shop)/layout.tsx']));
+        expect(both.map((change) => change.path)).toEqual(['src/app/(admin)/layout.tsx', 'src/app/(admin)/ronza-chat.tsx', 'src/app/(shop)/layout.tsx', 'src/app/(shop)/ronza-chat.tsx']);
+    });
+
+    it('says exactly that when no layout under the app folder renders the html element', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'app/layout.tsx', 'export default function Layout({ children }: { children: React.ReactNode }) {\n  return <main>{children}</main>;\n}\n');
+        write(folder, 'app/page.tsx', 'export default function Page() {\n  return null;\n}\n');
+        expect(planRule('nextjs', folder, values())).toEqual({ kind: 'does-not-apply', why: 'No layout file under the app folder renders the html element.' });
+        const empty = emptyTemporaryFolder();
+        write(empty, 'app/page.tsx', 'export default function Page() {\n  return null;\n}\n');
+        expect(planRule('nextjs', empty, values())).toEqual({ kind: 'does-not-apply', why: 'No layout file under the app folder renders the html element.' });
+    });
+
     it('does not apply when the children are not rendered exactly once, or a ronza-chat file is already there', () => {
         const twice = emptyTemporaryFolder();
         write(twice, 'app/layout.tsx', fixture('next/layout-two-children.tsx'));
@@ -265,6 +388,11 @@ describe('Astro', () => {
                 before: testProjectFile('astro', 'src/layouts/Layout.astro'),
                 after: testProjectFile('astro', 'src/layouts/Layout.astro').replace('        <slot />\n    </body>', `        <slot />\n        ${ASTRO_LINE}\n    </body>`),
             },
+            {
+                path: 'src/layouts/RouterLayout.astro',
+                before: testProjectFile('astro', 'src/layouts/RouterLayout.astro'),
+                after: testProjectFile('astro', 'src/layouts/RouterLayout.astro').replace('        <slot />\n    </body>', `        <slot />\n        ${ASTRO_LINE}\n    </body>`),
+            },
         ]);
     });
 
@@ -273,7 +401,7 @@ describe('Astro', () => {
         write(folder, 'src/layouts/Themed.astro', fixture('astro/Layout-two-bodies.astro'));
         write(folder, 'src/layouts/Post.astro', '---\nimport Layout from \'./Layout.astro\';\n---\n<Layout title="Post"><slot /></Layout>\n');
         const plan = planRule('astro', folder, values());
-        expect(changesOf(plan).map((change) => change.path)).toEqual(['src/components/Landing.astro', 'src/layouts/Layout.astro']);
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['src/components/Landing.astro', 'src/layouts/Layout.astro', 'src/layouts/RouterLayout.astro']);
         expect(plan).toMatchObject({ leftOut: [{ path: 'src/layouts/Themed.astro', why: 'it has more than one closing body tag' }] });
     });
 
@@ -352,12 +480,51 @@ describe('Express and Pug', () => {
         }]);
     });
 
-    it('prefers the layout that is extended over a page that has a body of its own, and names that page', () => {
+    it('adds the script to a page that has a body of its own and extends nothing, beside the layout', () => {
         const folder = copyOfTestProject('express-pug');
         write(folder, 'views/error.pug', 'doctype html\nhtml\n    body\n        h1 Error\n');
         const plan = planRule('express-pug', folder, values());
+        expect(plan).toMatchObject({ kind: 'changes', leftOut: [], notPicked: [] });
+        expect(changesOf(plan)).toEqual([
+            { path: 'views/error.pug', before: 'doctype html\nhtml\n    body\n        h1 Error\n', after: `doctype html\nhtml\n    body\n        h1 Error\n        ${PUG_LINE}\n` },
+            { path: 'views/layout.pug', before: testProjectFile('express-pug', 'views/layout.pug'), after: `${testProjectFile('express-pug', 'views/layout.pug')}        ${PUG_LINE}\n` },
+        ]);
+    });
+
+    it('edits every page when no template extends another: they are all documents', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'views/home.pug', 'doctype html\nhtml\n  body\n    h1 Home\n');
+        write(folder, 'views/contact.pug', 'doctype html\nhtml\n  body\n    h1 Contact\n');
+        expect(changesOf(planRule('express-pug', folder, values())).map((change) => change.path)).toEqual(['views/contact.pug', 'views/home.pug']);
+    });
+
+    it('leaves an email\'s layout alone, and names it once', () => {
+        const folder = emptyTemporaryFolder();
+        const layout = 'doctype html\nhtml\n  head\n    title Site\n  body\n    block content\n';
+        write(folder, 'views/layout.pug', layout);
+        write(folder, 'views/index.pug', 'extends layout\n\nblock content\n  h1 Home\n');
+        write(folder, 'views/email/email-layout.pug', layout.replace('Site', 'Email'));
+        write(folder, 'views/email/password-reset.pug', 'extends email-layout\n\nblock content\n  p Reset your password\n');
+        write(folder, 'views/newsletters/weekly.pug', 'doctype html\nhtml\n  body\n    h1 This week\n');
+        write(folder, 'views/mail-receipt.pug', 'doctype html\nhtml\n  body\n    h1 Receipt\n');
+        const plan = planRule('express-pug', folder, values());
+        expect(changesOf(plan)).toEqual([{ path: 'views/layout.pug', before: layout, after: `${layout}    ${PUG_LINE}\n` }]);
+        expect(plan).toMatchObject({
+            leftOut: [],
+            notPicked: [
+                { path: 'views/email/email-layout.pug', why: 'it is an email, not a page of the website' },
+                { path: 'views/mail-receipt.pug', why: 'it is an email, not a page of the website' },
+                { path: 'views/newsletters/weekly.pug', why: 'it is an email, not a page of the website' },
+            ],
+        });
+    });
+
+    it('names a layout that nothing extends for what it is, and does not call it unsafe', () => {
+        const folder = copyOfTestProject('express-pug');
+        write(folder, 'views/old-layout.pug', 'doctype html\nhtml\n    body\n        block content\n        block scripts\n');
+        const plan = planRule('express-pug', folder, values());
         expect(changesOf(plan).map((change) => change.path)).toEqual(['views/layout.pug']);
-        expect(plan).toMatchObject({ leftOut: [], notPicked: [{ path: 'views/error.pug', why: 'it has a body of its own and no other template extends it' }] });
+        expect(plan).toMatchObject({ leftOut: [], notPicked: [{ path: 'views/old-layout.pug', why: 'no other template extends it' }] });
     });
 
     it('names a layout it cannot edit safely beside the one it can', () => {

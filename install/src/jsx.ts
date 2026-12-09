@@ -255,6 +255,19 @@ export function addWidgetToEntry(source: string, options: { fileName: string; wi
     return { ok: true, text: applyEdits(source, edits) };
 }
 
+/** True when the file's JSX has an `<html>` element: in a Next.js app folder, that is what makes a layout a root layout. */
+export function rendersTheHtmlElement(source: string, fileName: string): boolean {
+    const parsed = parseSource(source, fileName);
+    if (!parsed) return false;
+    let found = false;
+    visit(parsed.program, null, (node) => {
+        if (node.type !== 'JSXOpeningElement') return;
+        const name = nodeOf(node, 'name');
+        if (name?.type === 'JSXIdentifier' && name.name === 'html') found = true;
+    });
+    return found;
+}
+
 function isTheChildren(expression: AstNode | null): boolean {
     if (!expression) return false;
     if (expression.type === 'Identifier') return expression.name === 'children';
