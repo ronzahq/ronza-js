@@ -16,7 +16,9 @@ Guides for doing the same by hand: https://ronza.ai/docs/install
 1. Looks at the project in the current folder (or `--dir`).
 2. Checks git. With uncommitted changes, or outside a git repository, it lists what it found and asks
    "Do you want to continue anyway?".
-3. Recognises what the project is built with. If the agent is already there, it says so and changes nothing.
+3. Recognises what the project is built with. If the agent is already there, it says so and changes nothing: the
+   sign-in is then only for checking that the agent loads, and it tells you if the project holds a different
+   agent than the one you pick.
 4. Shows the change as a diff and asks for a yes. Your agent's key is written as `pk_…` at this point.
 5. Asks you to sign in to Ronza: it prints a one-time code and opens your browser, where you approve it and pick
    the agent. If the agent has both the chat bubble and Center stage switched on, it asks which one.

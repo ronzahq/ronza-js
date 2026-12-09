@@ -8,8 +8,8 @@ import { INSTALLER_VERSION, type HttpClient } from './http.ts';
 import { readAgent, readSightings, startWatch } from './install-api.ts';
 import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer, type Channel } from './install-values.ts';
 import {
-    addPackageCommand, findExistingInstall, findPackageManager, foldersUpTo, guideOfRule, LOCKFILE_NAMES, packageCommandText, readProject, recognise, RULE_TITLES,
-    yarnMajorVersion,
+    addPackageCommand, findExistingInstall, findPackageManager, foldersUpTo, guideOfRule, installedAgentKeys, LOCKFILE_NAMES, packageCommandText, readProject, recognise,
+    RULE_TITLES, yarnMajorVersion,
     type GuideSlug, type PackageCommand, type RuleName,
 } from './project.ts';
 import { planRule, type FileChange, type RulePlan } from './rules.ts';
@@ -238,7 +238,7 @@ async function chooseChannel(context: Context, agent: AgentAnswer): Promise<Chan
     }
 }
 
-type WaitOutcome = 'seen' | 'refused' | 'not-seen' | 'failed';
+type WaitOutcome = 'seen' | 'refused' | 'not-seen' | 'failed' | 'interrupted';
 
 /**
  * Step 7: watches for up to 10 minutes for the agent to start, or to be refused, on a website.
@@ -250,7 +250,19 @@ type WaitOutcome = 'seen' | 'refused' | 'not-seen' | 'failed';
  *     same address would look the same, so the sentence says exactly that, and the wait ends;
  *   - any other address where it had loaded before: its visitors. Named once, and the wait goes on.
  */
-async function waitForTheAgent(context: Context, accessToken: string): Promise<WaitOutcome> {
+async function waitForTheAgent(context: Context, accessToken: string, changeWasMade: boolean): Promise<WaitOutcome> {
+    // A signal ends the wait and nothing else: what was written stays. The last line says where that leaves things.
+    context.interruption.rollback = async () => {
+        context.print(`Stopped. ${changeWasMade ? 'The change is kept' : 'Nothing was changed'}; the installer did not see the agent load. Open a page of your website to check it.`);
+    };
+    try {
+        return await watchForTheAgent(context, accessToken);
+    } finally {
+        if (!context.interruption.requested) context.interruption.rollback = null;
+    }
+}
+
+async function watchForTheAgent(context: Context, accessToken: string): Promise<WaitOutcome> {
     const { http, clock } = context.environment;
     const watch = await startWatch(http, clock, context.apiUrl, accessToken);
     if (!watch.ok) {
@@ -272,8 +284,8 @@ async function waitForTheAgent(context: Context, accessToken: string): Promise<W
     const alreadyLoadingOn: string[] = [];
     let failuresInARow = 0;
     while (clock.now() < deadline) {
-        if (context.interruption.requested) return 'failed';
         const sightings = await readSightings(http, clock, context.apiUrl, accessToken);
+        if (context.interruption.requested) break;
         if (!sightings.ok) {
             failuresInARow += 1;
             if (sightings.unauthorized || failuresInARow >= 3) {
@@ -308,6 +320,12 @@ async function waitForTheAgent(context: Context, accessToken: string): Promise<W
             }
         }
         await clock.sleep(SIGHTINGS_EVERY_MILLISECONDS);
+        if (context.interruption.requested) break;
+    }
+    if (context.interruption.requested) {
+        // The signal's own clean-up prints the last line and revokes the token; nothing more is said here.
+        await context.interruption.done;
+        return 'interrupted';
     }
     if (alreadyLoadingOn.length > 0) {
         const websites = alreadyLoadingOn.map((address) => printable(address)).join(', ');
@@ -325,7 +343,7 @@ async function waitForTheAgent(context: Context, accessToken: string): Promise<W
  * Steps 5 and 8 around `work`: signs in with the device flow, runs `work` with the token, and revokes the token
  * whatever `work` does. The token and the device code are never printed.
  */
-async function signedIn(context: Context, work: (accessToken: string) => Promise<number>): Promise<number> {
+async function signedIn(context: Context, why: string, work: (accessToken: string) => Promise<number>): Promise<number> {
     const { environment } = context;
     const { terminal, http, env } = environment;
 
@@ -339,11 +357,11 @@ async function signedIn(context: Context, work: (accessToken: string) => Promise
     const cannotOpenABrowser = !terminal.interactive || Boolean(env.SSH_TTY || env.SSH_CONNECTION || env.SSH_CLIENT || env.CI);
     context.print('');
     if (cannotOpenABrowser) {
-        context.print('Sign in to Ronza to choose the agent. Open this address in a browser:');
+        context.print(`${why} Open this address in a browser:`);
         context.print(`  ${authorization.verificationAddressWithCode}`);
         context.print(`and check that the page shows the code ${authorization.userCode}.`);
     } else {
-        context.print('Sign in to Ronza to choose the agent.');
+        context.print(why);
         context.print(`First copy your one-time code: ${authorization.userCode}`);
         await terminal.ask(`Press Enter to open ${authorization.verificationAddress} in your browser...`);
         if (!(await environment.openBrowser(authorization.verificationAddress))) {
@@ -410,6 +428,7 @@ function whatIsLeft(context: Context, changedFiles: readonly string[], rule: Rul
 }
 
 function exitCodeOfWait(outcome: WaitOutcome): number {
+    if (outcome === 'interrupted') return EXIT_CODE.interrupted;
     return outcome === 'refused' || outcome === 'failed' ? EXIT_CODE.failed : EXIT_CODE.done;
 }
 
@@ -448,8 +467,26 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         const where = installedIn.slice(0, 5).map(shown).join(', ') + (installedIn.length > 5 ? ` and ${installedIn.length - 5} more` : '');
         print(`The agent is already installed in this project (${where}). Nothing was changed.`);
         if (!options.wait || options.dryRun) return EXIT_CODE.done;
-        return signedIn(context, async (accessToken) => {
-            const outcome = await waitForTheAgent(context, accessToken);
+        // Nothing is left to change, so the sign-in has one use: to watch for the agent. It also says which agent
+        // the person means, and a project that holds another agent's key is not confirmed as that one.
+        const signInToWatch = 'The agent is already installed in this project. Sign in so the installer can check that it loads, or stop here with Ctrl+C.';
+        return signedIn(context, signInToWatch, async (accessToken) => {
+            const agent = await readAgent(environment.http, environment.clock, apiUrl, accessToken);
+            if (!agent.ok) {
+                print(`${agent.problem} Nothing was changed.`);
+                return EXIT_CODE.failed;
+            }
+            const keysInTheProject = installedAgentKeys(folder, installedIn);
+            const otherKey = keysInTheProject.find((key) => key !== agent.value.agent.publicKey);
+            if (otherKey !== undefined) {
+                print(`This project has a different agent installed (its key ends in …${otherKey.slice(-4)}) than the one you chose (${printable(agent.value.agent.name)}). Nothing was changed.`);
+                return EXIT_CODE.failed;
+            }
+            if (keysInTheProject.length === 0) {
+                print(`The installer could not read the agent's key in this project's source, so it cannot tell whether it is ${printable(agent.value.agent.name)}, the agent you chose.`);
+            }
+            const outcome = await waitForTheAgent(context, accessToken, false);
+            if (outcome === 'interrupted') return EXIT_CODE.interrupted;
             whatIsLeft(context, [], null, null);
             return exitCodeOfWait(outcome);
         });
@@ -508,7 +545,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     }
 
     // 5 to 8.
-    return signedIn(context, async (accessToken) => {
+    return signedIn(context, 'Sign in to Ronza to choose the agent.', async (accessToken) => {
         const agent = await readAgent(environment.http, environment.clock, apiUrl, accessToken);
         if (!agent.ok) {
             print(`${agent.problem} Nothing was changed.`);
@@ -624,7 +661,8 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         print(`The agent is in ${changedFiles.map(shown).join(', ')}.`);
 
         // 7. Wait and confirm.
-        const outcome: WaitOutcome | null = options.wait ? await waitForTheAgent(context, accessToken) : null;
+        const outcome: WaitOutcome | null = options.wait ? await waitForTheAgent(context, accessToken, true) : null;
+        if (outcome === 'interrupted') return EXIT_CODE.interrupted;
 
         // 8. What is left. The token is revoked by `signedIn` on the way out.
         whatIsLeft(context, changedFiles, rule, packageCommandNotRun);

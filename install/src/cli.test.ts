@@ -206,8 +206,30 @@ describe('the built file, run as a command with no terminal', () => {
         expect(interrupted).toBe(true);
         expect(outcome.exitCode).toBe(130);
         expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
-        // The change was made before the wait, and stays.
+        // The change was made before the wait, and stays. The last thing printed says so.
         expect(readFileSync(path.join(folder, 'index.html'), 'utf8')).toContain(TEST_LINE);
+        expect(outcome.output.trimEnd().endsWith('Stopped. The change is kept; the installer did not see the agent load. Open a page of your website to check it.')).toBe(true);
+    }, 30_000);
+
+    it('says that nothing was changed when it is stopped while it watches an agent that was already installed', async () => {
+        standIn.script.sightings = [[]];
+        const folder = copyOfTestProject('html');
+        writeFileSync(path.join(folder, 'index.html'), readFileSync(path.join(folder, 'index.html'), 'utf8').replace('    </body>', `        ${TEST_LINE}\n    </body>`));
+        const before = snapshotOfFolder(folder);
+        let interrupted = false;
+        const outcome = await runCli(['--dir', folder, '--ignore-git-changes'], {
+            env: env(),
+            onOutput(output, kill) {
+                if (!interrupted && output.includes('Start your website and open a page.')) {
+                    interrupted = true;
+                    kill('SIGINT');
+                }
+            },
+        });
+        expect(outcome.exitCode, outcome.output).toBe(130);
+        expect(outcome.output.trimEnd().endsWith('Stopped. Nothing was changed; the installer did not see the agent load. Open a page of your website to check it.')).toBe(true);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
     }, 30_000);
 });
 

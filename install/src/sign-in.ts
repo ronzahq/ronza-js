@@ -59,6 +59,15 @@ export const APPROVAL_ORIGIN = 'https://app.ronza.ai';
 const DEFAULT_RETRY_SECONDS = 5;
 const LONGEST_RETRY_SECONDS = 60;
 
+/** A wait, as a person would say it: "about 20 seconds", "about a minute", "about 12 minutes", "about 3 hours". */
+export function inPlainWords(seconds: number): string {
+    if (seconds < 45) return `about ${Math.max(1, Math.round(seconds))} seconds`;
+    if (seconds < 90) return 'about a minute';
+    if (seconds < 55 * 60) return `about ${Math.round(seconds / 60)} minutes`;
+    if (seconds < 90 * 60) return 'about an hour';
+    return `about ${Math.round(seconds / 3600)} hours`;
+}
+
 /**
  * `pinned`: the run talks to the real API, so the approval page must be on app.ronza.ai. An answer that names any
  * other address is refused: the installer would print it, and open it, as Ronza's own.
@@ -71,7 +80,10 @@ export async function requestDeviceAuthorization(http: HttpClient, apiUrl: strin
         return { ok: false, problem: `Could not reach Ronza at ${apiUrl} (${reasonOf(error)}).` };
     }
     const body = jsonOf(answer);
-    if (answer.status === 429) return { ok: false, problem: 'Ronza was asked for too many codes from this address. Try again in a while.' };
+    if (answer.status === 429) {
+        if (answer.retryAfterSeconds === null) return { ok: false, problem: 'Ronza was asked for too many codes from this address. Try again in a while.' };
+        return { ok: false, problem: `Too many sign-in attempts from this network. Try again in ${inPlainWords(answer.retryAfterSeconds)}.` };
+    }
     if (answer.status !== 200 || body === null) return { ok: false, problem: `Ronza did not start the sign-in (status ${answer.status}).` };
 
     const verificationAddress = webAddress(body.verification_uri);

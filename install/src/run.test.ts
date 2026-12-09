@@ -829,17 +829,105 @@ describe('waiting for the agent to load', () => {
         expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
     });
 
-    it('for an agent that is already installed, signs in first so that it can watch', async () => {
+    it('for an agent that is already installed, signs in only to watch, and says so', async () => {
         const folder = copyOfTestProject('html');
         write(folder, 'index.html', EXPECTED_AFTER.html['index.html']);
         const before = snapshotOfFolder(folder);
         const outcome = await run(folder, [], { answers: [''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
-        expect(outcome.output).toContain('already installed');
+        expect(outcome.output).toContain('The agent is already installed in this project. Sign in so the installer can check that it loads, or stop here with Ctrl+C.');
+        expect(outcome.output).not.toContain('to choose the agent');
         expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
         expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requestsTo('/v1/install/agent')).toHaveLength(1);
         expect(standIn.requestsTo('/v1/install/watch')).toHaveLength(1);
         expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+    });
+
+    it('says the same with no terminal, before the address to open', async () => {
+        const folder = copyOfTestProject('react-vite');
+        write(folder, 'src/main.tsx', EXPECTED_AFTER['react-vite']['src/main.tsx']);
+        const outcome = await run(folder, [], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).toContain('The agent is already installed in this project. Sign in so the installer can check that it loads, or stop here with Ctrl+C.');
+        expect(outcome.output).toContain(`${STAND_IN_VERIFICATION_ADDRESS}?code=${STAND_IN_USER_CODE}`);
+        expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
+    });
+});
+
+describe('an installed agent that is not the one chosen in the browser', () => {
+    const OTHER_KEY = 'pk_anotherAgent0000000000000000wXyZ';
+
+    async function expectADifferentAgent(folder: string): Promise<void> {
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, [], { answers: [''] });
+        expect(outcome.exitCode, outcome.output).toBe(1);
+        expect(outcome.output).toContain('This project has a different agent installed (its key ends in …wXyZ) than the one you chose (Mug helper). Nothing was changed.');
+        // Only the last four characters of the key that was found, and no watch for an agent that is not there.
+        expect(outcome.output).not.toContain(OTHER_KEY);
+        expect(outcome.output).not.toContain('Start your website');
+        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
+        expect(standIn.requestsTo('/v1/install/sightings')).toEqual([]);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+    }
+
+    it('is told from the key in the install line', async () => {
+        const folder = copyOfTestProject('html');
+        write(folder, 'index.html', EXPECTED_AFTER.html['index.html'].replace(TEST_KEY, OTHER_KEY));
+        await expectADifferentAgent(folder);
+    });
+
+    it('is told from the agentKey in the source', async () => {
+        const react = copyOfTestProject('react-vite');
+        write(react, 'src/main.tsx', EXPECTED_AFTER['react-vite']['src/main.tsx'].replace(TEST_KEY, OTHER_KEY));
+        await expectADifferentAgent(react);
+    });
+
+    it('is told from the Center stage address in a template', async () => {
+        const pug = copyOfTestProject('express-pug');
+        write(pug, 'views/layout.pug', `${testProjectFile('express-pug', 'views/layout.pug')}        script(async src="https://cdn.ronza.ai/w/${OTHER_KEY}/center.js")\n`);
+        await expectADifferentAgent(pug);
+    });
+
+    it('is what a project with two different keys in it has, even when one of them is the chosen agent\'s', async () => {
+        const folder = copyOfTestProject('html');
+        write(folder, 'index.html', EXPECTED_AFTER.html['index.html']);
+        write(folder, 'about.html', EXPECTED_AFTER.html['about.html'].replace(TEST_KEY, OTHER_KEY));
+        await expectADifferentAgent(folder);
+    });
+
+    it('cannot be told when the key is not written in the source: the installer says so and watches', async () => {
+        const folder = copyOfTestProject('react-vite');
+        write(folder, 'src/main.tsx', EXPECTED_AFTER['react-vite']['src/main.tsx'].replace(`agentKey="${TEST_KEY}"`, 'agentKey={import.meta.env.VITE_RONZA_AGENT_KEY}'));
+        const outcome = await run(folder, [], { answers: [''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).toContain('could not read the agent\'s key');
+        expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
+    });
+});
+
+describe('too many sign-in attempts', () => {
+    it('are answered with how long to wait, in plain words', async () => {
+        const cases: Array<[string, string]> = [['720', 'about 12 minutes'], ['45', 'about a minute'], ['20', 'about 20 seconds'], ['3600', 'about an hour'], ['9000', 'about 3 hours'], ['100', 'about 2 minutes']];
+        for (const [retryAfter, words] of cases) {
+            standIn.script.instead['POST /v1/oauth/device_authorization'] = [{ status: 429, retryAfter, body: { error: 'slow_down' } }];
+            const folder = copyOfTestProject('html');
+            const before = snapshotOfFolder(folder);
+            const outcome = await run(folder, [], { answers: ['y'] });
+            expect(outcome.exitCode).toBe(1);
+            expect(outcome.output, retryAfter).toContain(`Too many sign-in attempts from this network. Try again in ${words}.`);
+            expect(snapshotOfFolder(folder)).toEqual(before);
+        }
+        expect(standIn.requestsTo('/v1/oauth/token')).toEqual([]);
+    });
+
+    it('are answered without a time when the server names none', async () => {
+        standIn.script.instead['POST /v1/oauth/device_authorization'] = [{ status: 429, body: { error: 'slow_down' } }];
+        const outcome = await run(copyOfTestProject('html'), [], { answers: ['y'] });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('Ronza was asked for too many codes from this address. Try again in a while.');
+        expect(outcome.output).not.toContain('Too many sign-in attempts');
     });
 });
 

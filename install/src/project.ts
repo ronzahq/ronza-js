@@ -190,6 +190,25 @@ export function findExistingInstall(folder: string): string[] {
     });
 }
 
+const KEY_IN_AN_ADDRESS = /\/w\/(pk_[A-Za-z0-9_-]+)(?:\/center)?\.js/g;
+const KEY_GIVEN_TO_A_PACKAGE = /\bagentKey\s*[=:]\s*\{?\s*["'`](pk_[A-Za-z0-9_-]+)["'`]/g;
+
+/**
+ * The public keys of the agent that is installed, read from the files `findExistingInstall` named: the key in the
+ * install line's address, and the `agentKey` written in the source. Each key once. Empty when the key is not written
+ * in the source (it comes from a setting, say).
+ */
+export function installedAgentKeys(folder: string, files: readonly string[]): string[] {
+    const keys = new Set<string>();
+    for (const file of files) {
+        const text = readText(path.join(folder, file)) ?? '';
+        for (const pattern of [KEY_IN_AN_ADDRESS, KEY_GIVEN_TO_A_PACKAGE]) {
+            for (const match of text.matchAll(pattern)) keys.add(match[1]);
+        }
+    }
+    return [...keys];
+}
+
 export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun';
 
 const LOCKFILES: ReadonlyArray<readonly [string, PackageManager]> = [
