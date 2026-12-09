@@ -126,20 +126,108 @@ describe('plain HTML', () => {
         for (const change of changes) expect(change.after).toBe(`<!doctype html>\n<html>\n<body>\n${TEST_LINE}\n</body>\n</html>\n`);
     });
 
-    it('does not go into a folder that is a project of its own, and does not name its files', () => {
+    const SASS_ONLY = '{"name":"shop-styles","private":true,"scripts":{"build":"sass scss/:css/"},"devDependencies":{"sass":"^1.71.1"}}';
+
+    it('changes the pages beside a package.json that only holds tooling: they are pages of this site', () => {
         const folder = emptyTemporaryFolder();
         write(folder, 'index.html', PAGE);
-        write(folder, 'docs/index.html', PAGE);
-        write(folder, 'angular-app/package.json', '{"name":"angular-app","dependencies":{"@angular/core":"^17.2.0"}}');
-        write(folder, 'angular-app/src/index.html', '<!doctype html>\n<html lang="en">\n  <head>\n    <base href="/">\n  </head>\n  <body>\n    <app-root></app-root>\n  </body>\n</html>\n');
-        write(folder, 'tools/widget/package.json', '{"name":"widget"}');
-        write(folder, 'tools/widget/demo/two.html', fixture('html/two-bodies.html'));
+        write(folder, 'shop/index.html', PAGE);
+        write(folder, 'shop/package.json', SASS_ONLY);
+        write(folder, 'docs/guide/index.html', PAGE);
+        write(folder, 'docs/package.json', '{"name":"docs","devDependencies":{"prettier":"3.0.0","eslint":"9.0.0","live-server":"1.2.2"}}');
         const plan = planRule('html', folder, values());
-        expect(changesOf(plan).map((change) => change.path)).toEqual(['docs/index.html', 'index.html']);
-        expect(plan).toMatchObject({ leftOut: [], notPicked: [] });
-        // The project's own package.json does not close the project's own folder.
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['docs/guide/index.html', 'index.html', 'shop/index.html']);
+        expect(plan).toMatchObject({ leftOut: [], notPicked: [], separateProjects: [] });
+    });
+
+    it('changes pages that live in src with a tooling package.json there, when run at the root', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'README.txt', 'A website.\n');
+        write(folder, 'src/package.json', SASS_ONLY);
+        write(folder, 'src/index.html', PAGE);
+        write(folder, 'src/about/index.html', PAGE);
+        expect(changesOf(planRule('html', folder, values())).map((change) => change.path)).toEqual(['src/about/index.html', 'src/index.html']);
+    });
+
+    it('does not change the pages of a folder that is a project of another kind, and names the folder once', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'index.html', PAGE);
+        write(folder, 'react-app/package.json', '{"name":"react-app","dependencies":{"react":"19.0.0"},"devDependencies":{"vite":"7.0.0"}}');
+        write(folder, 'react-app/index.html', '<!doctype html>\n<html>\n<head></head>\n<body>\n<div id="root"></div>\n<script type="module" src="/src/main.jsx"></script>\n</body>\n</html>\n');
+        write(folder, 'react-app/public/offline.html', PAGE);
+        write(folder, 'angular-app/package.json', '{"name":"angular-app","dependencies":{"@angular/core":"^17.2.0"}}');
+        write(folder, 'angular-app/src/index.html', PAGE);
+        write(folder, 'blog/package.json', '{"name":"blog","devDependencies":{"@11ty/eleventy":"3.0.0"}}');
+        write(folder, 'blog/_site/index.html', PAGE);
+        write(folder, 'blog/index.html', PAGE);
+        const plan = planRule('html', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['index.html']);
+        expect(plan).toMatchObject({
+            leftOut: [],
+            separateProjects: [
+                { folder: 'angular-app', what: 'a separate Angular app' },
+                { folder: 'blog', what: 'a separate Eleventy site' },
+                { folder: 'react-app', what: 'a separate React app built with Vite' },
+            ],
+        });
+    });
+
+    it('names an AMP page in a tooling folder like any other AMP page', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'index.html', PAGE);
+        write(folder, 'shop/package.json', SASS_ONLY);
+        write(folder, 'shop/amp.html', '<!doctype html>\n<html amp lang="en">\n<head></head>\n<body>\n</body>\n</html>\n');
+        const plan = planRule('html', folder, values());
+        expect(changesOf(plan).map((change) => change.path)).toEqual(['index.html']);
+        expect(plan).toMatchObject({ leftOut: [{ path: 'shop/amp.html', why: 'an AMP page cannot carry this script' }] });
+    });
+
+    it('says so when every page here belongs to a separate project', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'app/package.json', '{"name":"app","dependencies":{"vue":"3.5.0"}}');
+        write(folder, 'app/index.html', PAGE);
+        const plan = planRule('html', folder, values());
+        expect(plan).toMatchObject({ kind: 'does-not-apply' });
+        expect(plan.kind === 'does-not-apply' ? plan.why : '').toContain('app: a separate Vue app; run the installer in that folder.');
+    });
+
+    it('never leaves a page unmentioned: each one is changed, named as left out, or inside a named separate project', () => {
+        const folder = emptyTemporaryFolder();
+        const pages: Record<string, string> = {
+            'index.html': PAGE,
+            'about/team/index.html': PAGE,
+            'shop/index.html': PAGE,
+            'shop/amp/index.html': '<!doctype html>\n<html amp>\n<head></head>\n<body>\n</body>\n</html>\n',
+            'shop/open.html': fixture('html/no-closing-body.html'),
+            'old/two.html': fixture('html/two-bodies.html'),
+            'old/templated.html': '<!doctype html>\n<html>\n<head></head>\n<body>\n{{ content }}\n</body>\n</html>\n',
+            'tools/styles/preview/index.html': PAGE,
+            'apps/dashboard/index.html': PAGE,
+            'apps/dashboard/public/static.html': PAGE,
+            'apps/dashboard/packages/inner/demo.html': PAGE,
+            'apps/site/src/pages/x.html': PAGE,
+        };
+        for (const [file, content] of Object.entries(pages)) write(folder, file, content);
+        write(folder, 'partials/header.html', '<header>Acme</header>\n');
         write(folder, 'package.json', '{"name":"site","devDependencies":{"prettier":"3.0.0"}}');
-        expect(changesOf(planRule('html', folder, values())).map((change) => change.path)).toEqual(['docs/index.html', 'index.html']);
+        write(folder, 'shop/package.json', SASS_ONLY);
+        write(folder, 'tools/styles/package.json', SASS_ONLY);
+        write(folder, 'apps/dashboard/package.json', '{"name":"dashboard","dependencies":{"react":"19.0.0","react-scripts":"5.0.0"}}');
+        write(folder, 'apps/dashboard/packages/inner/package.json', SASS_ONLY);
+        write(folder, 'apps/site/package.json', '{"name":"site","dependencies":{"astro":"5.0.0"}}');
+
+        const plan = planRule('html', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        const changed = plan.changes.map((change) => change.path);
+        const leftOut = plan.leftOut.map((file) => file.path);
+        const separate = plan.separateProjects.map((project) => project.folder);
+        expect(changed).toEqual(['about/team/index.html', 'index.html', 'shop/index.html', 'tools/styles/preview/index.html']);
+        expect(leftOut.sort()).toEqual(['old/templated.html', 'old/two.html', 'shop/amp/index.html', 'shop/open.html']);
+        expect(separate).toEqual(['apps/dashboard', 'apps/site']);
+        for (const page of Object.keys(pages)) {
+            const places = [changed.includes(page), leftOut.includes(page), separate.some((project) => page.startsWith(`${project}/`))].filter(Boolean);
+            expect(places, page).toHaveLength(1);
+        }
     });
 
     it('handles a hand-written website of more than 50 pages, up to 300', () => {

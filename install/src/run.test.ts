@@ -1497,3 +1497,25 @@ describe('the Next.js component, for every visitor', () => {
         expect(snapshotOfFolder(folder)).toEqual(before);
     });
 });
+
+describe('a folder below the project that is a project of another kind', () => {
+    it('is named in the plan and again at the end, and its pages are not changed', async () => {
+        const folder = copyOfTestProject('html');
+        write(folder, 'admin/package.json', JSON.stringify({ name: 'admin', dependencies: { '@angular/core': '^17.2.0' } }));
+        write(folder, 'admin/src/index.html', '<!doctype html>\n<html lang="en">\n  <head>\n    <base href="/">\n  </head>\n  <body>\n    <app-root></app-root>\n  </body>\n</html>\n');
+        write(folder, 'styles/package.json', JSON.stringify({ name: 'styles', devDependencies: { sass: '^1.71.1' } }));
+        write(folder, 'styles/preview.html', '<!doctype html>\n<html>\n<body>\n<h1>Preview</h1>\n</body>\n</html>\n');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        const named = 'Separate projects, not changed:\n  admin: a separate Angular app; run the installer in that folder.';
+        expect(outcome.output.split(named)).toHaveLength(3);
+        expect(outcome.output.indexOf(named)).toBeLessThan(outcome.output.indexOf('Make this change?'));
+        expect(outcome.output.lastIndexOf(named)).toBeGreaterThan(outcome.output.indexOf('Files changed:'));
+        // A separate project does not make this one a partial install: the question is the plain one.
+        expect(outcome.questions[0]).toBe('Make this change? (y/N) ');
+        const after = snapshotOfFolder(folder);
+        expect(after['admin/src/index.html']).toBe(before['admin/src/index.html']);
+        expect(after['styles/preview.html']).toContain(TEST_LINE);
+    });
+});

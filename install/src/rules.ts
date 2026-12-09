@@ -3,7 +3,7 @@ import { isFile, listFiles, readText } from './files.ts';
 import type { InstallValues } from './install-values.ts';
 import { addChatToLayout, addWidgetToEntry, chatComponentSource, rendersTheHtmlElement, styleOfSource } from './jsx.ts';
 import { hasABodyOfItsOwn, insertAboveClosingBody, isAGeneratorTemplate, isAnAmpPage, isAWholeDocument, type ClosingBodyOptions } from './markup.ts';
-import { htmlPages, MOST_HTML_PAGES, nextAppFolder, nextLayouts, readProject, staticSiteGenerator, type RuleName } from './project.ts';
+import { htmlPages, MOST_HTML_PAGES, nextAppFolder, nextLayouts, otherKindOfProject, readProject, staticSiteGenerator, type RuleName } from './project.ts';
 import { addScriptToPugBody, countPugBodies, declaresPugBlocks, pugExtendsTargets } from './pug.ts';
 
 /**
@@ -36,6 +36,12 @@ export type RulePlan =
         readonly leftOut: ReadonlyArray<{ readonly path: string; readonly why: string }>;
         /** Files with a body of their own that the rule does not edit by design, named for the same reason. */
         readonly notPicked: ReadonlyArray<{ readonly path: string; readonly why: string }>;
+        /**
+         * Folders below the project that are projects of another kind (an app kept beside the website). Their
+         * pages are not this website's plain pages: the folder is named once, with what it is ("a separate Angular
+         * app"), and the installer is to be run there.
+         */
+        readonly separateProjects: ReadonlyArray<{ readonly folder: string; readonly what: string }>;
     }
     /** Several places fit and the rule cannot tell which is right: a person chooses. */
     | { readonly kind: 'choose'; readonly what: string; readonly candidates: readonly string[] }
@@ -80,7 +86,7 @@ function lineInEachPage(folder: string, files: readonly string[], line: string, 
         const named = leftOut.map((file) => `${file.path}: ${file.why}`).join('; ');
         return { kind: 'does-not-apply', why: `No page can be edited safely (${named}).` };
     }
-    return { kind: 'changes', changes, packageName: null, leftOut, notPicked: [] };
+    return { kind: 'changes', changes, packageName: null, leftOut, notPicked: [], separateProjects: [] };
 }
 
 /**
@@ -102,17 +108,38 @@ function planHtml(folder: string, values: InstallValues): RulePlan {
     const files = htmlPages(reading.project);
     if (files.length === 0) return { kind: 'does-not-apply', why: 'There is no .html page of the project\'s own in this folder.' };
 
+    // A folder below with a package.json of its own is judged by that package.json. A project of another kind (a
+    // React app, an Astro site) keeps its pages to itself, and is named once. One that only holds tooling (a style
+    // compiler, a formatter) is part of this website, and its pages are plain pages like any others.
+    const judged = new Map<string, string | null>();
+    function separateProjectHolding(file: string): { folder: string; what: string } | null {
+        const parts = file.split('/');
+        for (let depth = 1; depth < parts.length; depth += 1) {
+            const below = parts.slice(0, depth).join('/');
+            if (!judged.has(below)) judged.set(below, isFile(path.join(folder, below, 'package.json')) ? otherKindOfProject(path.join(folder, below)) : null);
+            const phrase = judged.get(below);
+            if (phrase) return { folder: below, what: `a separate ${phrase.replace(/^an? /, '')}` };
+        }
+        return null;
+    }
+
     const changes: FileChange[] = [];
     const leftOut: Array<{ path: string; why: string }> = [];
     const pastTheLimit: Array<{ path: string; why: string }> = [];
+    const separateProjects = new Map<string, string>();
     let templates = 0;
     for (const file of files) {
+        const separate = separateProjectHolding(file);
         const before = readText(path.join(folder, file));
         if (before === null) {
-            leftOut.push({ path: file, why: NOT_TEXT });
+            if (separate === null) leftOut.push({ path: file, why: NOT_TEXT });
             continue;
         }
         if (!isAWholeDocument(before)) continue;
+        if (separate !== null) {
+            separateProjects.set(separate.folder, separate.what);
+            continue;
+        }
         if (isAnAmpPage(before)) {
             leftOut.push({ path: file, why: 'an AMP page cannot carry this script' });
             continue;
@@ -130,15 +157,20 @@ function planHtml(folder: string, values: InstallValues): RulePlan {
         if (result.ok) changes.push({ path: file, before, after: result.text });
         else leftOut.push({ path: file, why: WHY_NOT_ONE_BODY[result.reason] });
     }
+    const separate = [...separateProjects].map(([below, what]) => ({ folder: below, what })).sort((first, second) => first.folder.localeCompare(second.folder));
     if (changes.length === 0) {
-        if (leftOut.length === 0) return { kind: 'does-not-apply', why: 'No .html file here is a whole page (a doctype or an html element, and a head or a body).' };
+        const elsewhere = separate.map((project) => `${project.folder}: ${project.what}; run the installer in that folder.`).join(' ');
+        if (leftOut.length === 0) {
+            if (separate.length > 0) return { kind: 'does-not-apply', why: `The pages here belong to separate projects. ${elsewhere}` };
+            return { kind: 'does-not-apply', why: 'No .html file here is a whole page (a doctype or an html element, and a head or a body).' };
+        }
         const named = leftOut.slice(0, 10).map((file) => `${file.path}: ${file.why}`).join('; ') + (leftOut.length > 10 ? `; and ${leftOut.length - 10} more` : '');
         if (templates === leftOut.length) {
-            return { kind: 'does-not-apply', why: `The pages here are templates of a site generator, not plain pages: the line belongs in the layout every page shares (${named}).` };
+            return { kind: 'does-not-apply', why: `The pages here are templates of a site generator, not plain pages: the line belongs in the layout every page shares (${named}).${elsewhere === '' ? '' : ` ${elsewhere}`}` };
         }
-        return { kind: 'does-not-apply', why: `No page can be edited safely (${named}).` };
+        return { kind: 'does-not-apply', why: `No page can be edited safely (${named}).${elsewhere === '' ? '' : ` ${elsewhere}`}` };
     }
-    return { kind: 'changes', changes, packageName: null, leftOut: [...leftOut, ...pastTheLimit], notPicked: [] };
+    return { kind: 'changes', changes, packageName: null, leftOut: [...leftOut, ...pastTheLimit], notPicked: [], separateProjects: separate };
 }
 
 const SCRIPT_TAG = /<script\b[^>]*>/gi;
@@ -178,7 +210,7 @@ function planReactVite(folder: string, values: InstallValues): RulePlan {
         }[result.reason];
         return { kind: 'does-not-apply', why: `${entryFile} ${why}.` };
     }
-    return { kind: 'changes', changes: [{ path: entryFile, before, after: result.text }], packageName: REACT_PACKAGE, leftOut: [], notPicked: [] };
+    return { kind: 'changes', changes: [{ path: entryFile, before, after: result.text }], packageName: REACT_PACKAGE, leftOut: [], notPicked: [], separateProjects: [] };
 }
 
 /** What one root layout of a Next.js app becomes: the layout with the component in it, and the new component beside it. */
@@ -241,7 +273,7 @@ function planNext(folder: string, values: InstallValues, chosen: readonly string
         toEdit = toEdit.filter((layout) => chosen.includes(layout));
         if (toEdit.length === 0) return { kind: 'does-not-apply', why: 'None of the root layouts was chosen.' };
     }
-    return { kind: 'changes', changes: toEdit.flatMap((layout) => editable.get(layout) ?? []), packageName: REACT_PACKAGE, leftOut, notPicked: [] };
+    return { kind: 'changes', changes: toEdit.flatMap((layout) => editable.get(layout) ?? []), packageName: REACT_PACKAGE, leftOut, notPicked: [], separateProjects: [] };
 }
 
 /**
@@ -335,7 +367,7 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
         if (layoutsToEdit.length === 0 && !pages.some((page) => editable.has(page))) return { kind: 'does-not-apply', why: 'None of the layouts was chosen.' };
     }
     const toEdit = [...layoutsToEdit, ...pages.filter((page) => editable.has(page))].sort();
-    return { kind: 'changes', changes: toEdit.flatMap((template) => editable.get(template) ?? []), packageName: null, leftOut, notPicked };
+    return { kind: 'changes', changes: toEdit.flatMap((template) => editable.get(template) ?? []), packageName: null, leftOut, notPicked, separateProjects: [] };
 }
 
 /** Works out the change of one rule for the project in `folder`. `chosen` answers an earlier `choose`. */

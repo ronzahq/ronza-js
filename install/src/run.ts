@@ -199,6 +199,15 @@ function printNamed(context: Context, files: ReadonlyArray<{ readonly path: stri
     if (files.length > MOST_FILES_NAMED) context.print(`  and ${files.length - MOST_FILES_NAMED} more`);
 }
 
+/** The folders below that are projects of another kind: named once each, with where to run the installer for them. */
+function printSeparateProjects(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>): void {
+    if (plan.separateProjects.length === 0) return;
+    context.print('Separate projects, not changed:');
+    for (const project of plan.separateProjects.slice(0, MOST_FILES_NAMED)) context.print(`  ${shown(project.folder)}: ${shown(project.what)}; run the installer in that folder.`);
+    if (plan.separateProjects.length > MOST_FILES_NAMED) context.print(`  and ${plan.separateProjects.length - MOST_FILES_NAMED} more`);
+    context.print('');
+}
+
 /** The files the rule leaves alone by design (an email, a layout nothing extends): named, and not as something to fix. */
 function printLeftAlone(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>): void {
     if (plan.notPicked.length === 0) return;
@@ -224,6 +233,7 @@ function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' 
     context.print('');
     for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
     // Never passed over in silence: a page that does not get the agent is named here, before the yes.
+    printSeparateProjects(context, plan);
     printLeftAlone(context, plan);
     if (plan.leftOut.length > 0) {
         context.print('Not changed, because the installer cannot add the line to them safely:');
@@ -465,13 +475,14 @@ function whatIsLeft(
         context.print(pageSwappingWarning(pageSwapping, 'that was made'));
     }
     if (plan === null) return;
-    if (plan.notPicked.length > 0) {
+    if (plan.separateProjects.length > 0 || plan.notPicked.length > 0) {
         context.print('');
+        printSeparateProjects(context, plan);
         printLeftAlone(context, plan);
     }
     if (plan.leftOut.length > 0) {
         // The last thing a person reads: the pages that still have no agent.
-        if (plan.notPicked.length === 0) context.print('');
+        if (plan.separateProjects.length === 0 && plan.notPicked.length === 0) context.print('');
         context.print('Not changed, add the line by hand:');
         printNamed(context, plan.leftOut);
     }

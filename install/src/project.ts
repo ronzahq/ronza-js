@@ -159,8 +159,8 @@ export const MOST_HTML_PAGES = 300;
 /**
  * The `.html` files of a plain website, at every depth. Left out, because a build writes them: the usual output
  * folders, `public` when package.json names a build tool or a generator, and, inside a git repository, every file
- * that git ignores. Left out as well: a folder that is a project of its own. Which of the files are whole pages is
- * for the rule to say.
+ * that git ignores. Which of the files are whole pages, and which belong to a project of another kind in a folder
+ * below, is for the rule to say.
  */
 export function htmlPages(project: Project): string[] {
     const hasBuildTool = BUILD_TOOLS.some((name) => project.dependencyNames.has(name)) || staticSiteGenerator(project) !== null;
@@ -169,8 +169,6 @@ export function htmlPages(project: Project): string[] {
         keep: (name) => HTML_PAGE.test(name),
         atMost: 5000,
         alsoSkip: hasBuildTool ? new Set(['public']) : undefined,
-        // A folder below with a package.json of its own is another project (an app kept beside the website, say).
-        stayOutOf: (folder) => isFile(path.join(folder, 'package.json')),
     });
     const notIgnored = filesGitDoesNotIgnore(project.folder, ['*.html', '*.htm', '*.HTML', '*.HTM']);
     return notIgnored === null ? pages : pages.filter((page) => notIgnored.has(page));
@@ -250,6 +248,27 @@ export function recognise(project: Project): Recognition {
     if (generator !== null) return named(generator);
     if (htmlPages(project).length > 0) return { kind: 'rule', rule: 'html' };
     return { kind: 'unknown' };
+}
+
+/** How the projects of each rule but the plain one are said in a sentence. */
+const RULE_PHRASES: Readonly<Record<Exclude<RuleName, 'html'>, string>> = {
+    'react-vite': 'a React app built with Vite',
+    nextjs: 'a Next.js project',
+    astro: 'an Astro site',
+    'express-pug': 'an Express app with Pug templates',
+};
+
+/**
+ * What kind of project a folder with its own package.json is, when it is not a folder of plain pages: "an Angular
+ * app", "an Astro site", "a site built with PostHTML". Null when its package.json only holds tooling (a style
+ * compiler, a linter, a formatter, a dev server), or cannot be read: its pages are then plain pages like any others.
+ */
+export function otherKindOfProject(folder: string): string | null {
+    const reading = readProject(folder);
+    if (!reading.ok) return null;
+    const recognition = recognise(reading.project);
+    if (recognition.kind === 'named') return recognition.phrase;
+    return recognition.kind === 'rule' && recognition.rule !== 'html' ? RULE_PHRASES[recognition.rule] : null;
 }
 
 /** Which guide a rule's projects read, for what is left to a person afterwards. */

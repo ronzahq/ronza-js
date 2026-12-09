@@ -63,7 +63,9 @@ several places fit (two layouts, say), it lists them and asks.
 
 No page is passed over in silence. A page the installer cannot edit safely (two closing body tags, say) is named
 with the reason before you say yes, the question becomes "The agent would be added to 5 of 7 pages. Add it to
-these 5 anyway?", and the pages left out are listed again as the last thing it prints.
+these 5 anyway?", and the pages left out are listed again as the last thing it prints. A folder below the
+project that is a project of another kind (an app kept beside the website) is named too, with a note to run the
+installer in that folder; a folder whose `package.json` only holds tooling is part of the website.
 
 For any other project (Vue, Angular, Next.js with a pages folder, Nuxt, SvelteKit, Remix, React Router in
 framework mode, TanStack Start, Gatsby, Eleventy, Hugo, Jekyll and the rest) it changes nothing: it prints the address of the matching guide and a prompt for your coding assistant.
