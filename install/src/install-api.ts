@@ -54,12 +54,25 @@ export async function readAgent(http: HttpClient, apiUrl: string, accessToken: s
     };
 }
 
-/** Starts the watch. Returns for how many seconds the server watches. */
-export async function startWatch(http: HttpClient, apiUrl: string, accessToken: string): Promise<ApiResult<number>> {
+export interface Watch {
+    /** For how many seconds the server watches. */
+    readonly watchSeconds: number;
+    /** The websites where the agent was already loading before the watch began. Empty when the server names none. */
+    readonly alreadySeenOn: readonly string[];
+}
+
+/** Starts the watch. */
+export async function startWatch(http: HttpClient, apiUrl: string, accessToken: string): Promise<ApiResult<Watch>> {
     const result = await call(http, 'POST', `${apiUrl}/v1/install/watch`, accessToken);
     if (!result.ok) return result;
-    const watchSeconds = result.value.watchSeconds;
-    return { ok: true, value: typeof watchSeconds === 'number' && watchSeconds > 0 ? watchSeconds : 600 };
+    const { watchSeconds, alreadySeenOn } = result.value;
+    return {
+        ok: true,
+        value: {
+            watchSeconds: typeof watchSeconds === 'number' && watchSeconds > 0 ? watchSeconds : 600,
+            alreadySeenOn: Array.isArray(alreadySeenOn) ? alreadySeenOn.filter((address): address is string => typeof address === 'string') : [],
+        },
+    };
 }
 
 export async function readSightings(http: HttpClient, apiUrl: string, accessToken: string): Promise<ApiResult<Sighting[]>> {

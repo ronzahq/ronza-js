@@ -468,14 +468,21 @@ describe('a step that fails', () => {
         expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
     });
 
-    it('an error nobody expected still revokes the token on its way out', async () => {
+    it('a package manager that throws is a failure like any other: every file is put back and the token is revoked', async () => {
         const folder = copyOfTestProject('react-vite');
-        await expect(run(folder, ['--yes', '--no-wait'], {
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--yes', '--no-wait'], {
             interactive: false,
-            packageManager() {
+            packageManager(_command, _arguments, commandFolder) {
+                writeFileSync(path.join(commandFolder, 'package.json'), '{ "half": "written" }');
+                writeFileSync(path.join(commandFolder, 'yarn.lock'), 'half written');
                 throw new Error('the package manager could not even be started');
             },
-        })).rejects.toThrow('could not even be started');
+        });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('pnpm add @ronza.ai/react');
+        expect(outcome.output).toContain('could not even be started');
+        expect(snapshotOfFolder(folder)).toEqual(before);
         expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
     });
 
@@ -664,6 +671,61 @@ describe('waiting for the agent to load', () => {
         const outcome = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
         expect(outcome.exitCode).toBe(0);
         expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
+    });
+
+    it('does not take a website where the agent was already live for the project just changed', async () => {
+        standIn.script.alreadySeenOn = ['https://www.acme.example', 'https://shop.acme.example'];
+        const liveSite = { kind: 'seen' as const, origin: 'https://www.acme.example', channel: 'bubble', at: '2026-01-01T10:00:00.000Z' };
+        const liveShop = { ...liveSite, origin: 'https://shop.acme.example' };
+        standIn.script.sightings = [[liveSite], [liveSite, liveShop], [liveSite, liveShop], [liveSite, liveShop, SEEN_ON_LOCALHOST]];
+        const outcome = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        // Said once for each address, however often the server lists it, and the wait goes on.
+        expect(outcome.output.match(/The agent is already loading on https:\/\/www\.acme\.example\./g)).toHaveLength(1);
+        expect(outcome.output.match(/The agent is already loading on https:\/\/shop\.acme\.example\./g)).toHaveLength(1);
+        expect(outcome.output).not.toContain('Seen on https://');
+        expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
+        expect(standIn.requestsTo('/v1/install/sightings')).toHaveLength(4);
+    });
+
+    it('confirms a new website that was not live before, and a developer machine even when it was', async () => {
+        standIn.script.alreadySeenOn = ['https://www.acme.example', 'http://localhost:5173', 'http://192.168.1.20:3000'];
+        standIn.script.sightings = [[{ kind: 'seen', origin: 'https://staging.acme.example', channel: 'bubble', at: '2026-01-01T10:00:00.000Z' }]];
+        const fresh = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
+        expect(fresh.exitCode, fresh.output).toBe(0);
+        expect(fresh.output).toContain('Seen on https://staging.acme.example. The agent is installed.');
+
+        for (const origin of ['http://localhost:5173', 'http://192.168.1.20:3000']) {
+            standIn.script.sightings = [[{ kind: 'seen', origin, channel: 'bubble', at: '2026-01-01T10:00:00.000Z' }]];
+            const local = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
+            expect(local.exitCode, local.output).toBe(0);
+            expect(local.output).toContain(`Seen on ${origin}. The agent is installed.`);
+        }
+    });
+
+    it('still reports a refusal while the agent loads on a website where it was already live', async () => {
+        standIn.script.alreadySeenOn = ['https://www.acme.example'];
+        standIn.script.sightings = [[
+            { kind: 'seen', origin: 'https://www.acme.example', channel: 'bubble', at: '2026-01-01T10:00:00.000Z' },
+            { kind: 'refused', origin: 'http://localhost:5173', channel: 'bubble', at: '2026-01-01T10:00:01.000Z', code: 'website_not_allowed' },
+        ]];
+        const outcome = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('The agent was refused on http://localhost:5173: website_not_allowed');
+        expect(outcome.output).not.toContain('The agent is installed.');
+    });
+
+    it('after 10 minutes with only such websites, says where the agent loads and that the project just changed was not seen', async () => {
+        standIn.script.alreadySeenOn = ['https://www.acme.example', 'https://shop.acme.example'];
+        standIn.script.sightings = [[{ kind: 'seen', origin: 'https://www.acme.example', channel: 'bubble', at: '2026-01-01T10:00:00.000Z' }]];
+        const outcome = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
+        expect(outcome.exitCode).toBe(0);
+        expect(outcome.output).not.toContain('The agent is installed.');
+        expect(outcome.output).toContain('The agent loads on https://www.acme.example, but it was not seen loading from the project that was just changed.');
+        expect(outcome.output).not.toContain('shop.acme.example');
+        expect(outcome.output).toContain('[ronza]');
+        expect(standIn.requestsTo('/v1/install/sightings').length).toBeGreaterThanOrEqual(199);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
     });
 
     it('after 10 minutes, says how to look in the browser console', async () => {

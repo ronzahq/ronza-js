@@ -41,6 +41,8 @@ export interface StandInScript {
     sightings: Sighting[][];
     /** The Markdown of the coding-assistant page, or null for a page that is not there. */
     promptPage: string | null;
+    /** The addresses where the agent was already loading before the watch began. Undefined: the answer has no such field. */
+    alreadySeenOn?: string[];
     /** The poll interval the sign-in names. 5 as in production; a test that waits in real time sets 1. */
     intervalSeconds: number;
     /** Called for every request, after it is recorded. */
@@ -148,7 +150,8 @@ export async function startStandIn(overrides: Partial<StandInScript> = {}): Prom
                 return authorized() ? answer(200, script.agent) : answer(401, { error: 'unauthorized' });
             }
             if (route === 'POST /v1/install/watch') {
-                return authorized() ? answer(200, { watchSeconds: 600 }) : answer(401, { error: 'unauthorized' });
+                if (!authorized()) return answer(401, { error: 'unauthorized' });
+                return answer(200, script.alreadySeenOn === undefined ? { watchSeconds: 600 } : { watchSeconds: 600, alreadySeenOn: script.alreadySeenOn });
             }
             if (route === 'GET /v1/install/sightings') {
                 if (!authorized()) return answer(401, { error: 'unauthorized' });

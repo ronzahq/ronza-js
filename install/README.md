@@ -24,7 +24,8 @@ Guides for doing the same by hand: https://ronza.ai/docs/install
    If anything fails, every file is put back as it was.
 7. Says "Start your website and open a page", and waits up to 10 minutes for the agent to load there. It then
    prints `Seen on http://localhost:5173. The agent is installed.`, or the reason the agent was refused, with a
-   link to the troubleshooting guide.
+   link to the troubleshooting guide. A website where the agent was already live before the run does not count:
+   it is named ("The agent is already loading on ..."), and the wait goes on for your own machine or a new website.
 8. Ends its sign-in and lists the files it changed and what is left for you: commit the change.
 
 ## What it never does

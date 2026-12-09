@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isDeveloperMachineAddress, sameAddress } from './addresses.ts';
 import { applyChanges, snapshotFiles, type FileSnapshot, type FileWriter } from './apply.ts';
 import type { RunOptions } from './arguments.ts';
 import { unifiedDiff } from './diff.ts';
@@ -200,7 +201,13 @@ async function chooseChannel(context: Context, agent: AgentAnswer): Promise<Chan
 
 type WaitOutcome = 'seen' | 'refused' | 'not-seen' | 'failed';
 
-/** Step 7: watches for up to 10 minutes for the agent to start, or to be refused, on any website. */
+/**
+ * Step 7: watches for up to 10 minutes for the agent to start, or to be refused, on a website.
+ *
+ * The server reports every website the agent loads on, and an agent that is already live keeps loading for its
+ * visitors. So a load only confirms this install when it comes from a website where the agent was not loading
+ * before the watch began, or from a developer's own machine. Any other load is named once, and the wait goes on.
+ */
 async function waitForTheAgent(context: Context, accessToken: string): Promise<WaitOutcome> {
     const { http, clock } = context.environment;
     const watch = await startWatch(http, context.apiUrl, accessToken);
@@ -208,13 +215,19 @@ async function waitForTheAgent(context: Context, accessToken: string): Promise<W
         context.print(`Could not watch for the agent: ${watch.problem}`);
         return 'failed';
     }
-    const waitSeconds = Math.min(watch.value, LONGEST_WAIT_SECONDS);
+    const { alreadySeenOn } = watch.value;
+    const waitSeconds = Math.min(watch.value.watchSeconds, LONGEST_WAIT_SECONDS);
     const minutes = Math.max(1, Math.round(waitSeconds / 60));
     context.print('');
     context.print('Start your website and open a page.');
     context.print(`Waiting up to ${minutes} minutes for the agent to load there. Ctrl+C stops the wait and keeps the change.`);
 
+    function confirmsThisInstall(origin: string): boolean {
+        return isDeveloperMachineAddress(origin) || !alreadySeenOn.some((address) => sameAddress(address, origin));
+    }
+
     const deadline = clock.now() + waitSeconds * 1000;
+    const alreadyLoadingOn: string[] = [];
     let failuresInARow = 0;
     while (clock.now() < deadline) {
         const sightings = await readSightings(http, context.apiUrl, accessToken);
@@ -226,10 +239,16 @@ async function waitForTheAgent(context: Context, accessToken: string): Promise<W
             }
         } else {
             failuresInARow = 0;
-            const seen = sightings.value.find((sighting) => sighting.kind === 'seen');
-            if (seen) {
-                context.print(`Seen on ${printable(seen.origin)}. The agent is installed.`);
+            const seen = sightings.value.filter((sighting) => sighting.kind === 'seen');
+            const confirming = seen.find((sighting) => confirmsThisInstall(sighting.origin));
+            if (confirming) {
+                context.print(`Seen on ${printable(confirming.origin)}. The agent is installed.`);
                 return 'seen';
+            }
+            for (const sighting of seen) {
+                if (alreadyLoadingOn.some((address) => sameAddress(address, sighting.origin))) continue;
+                alreadyLoadingOn.push(sighting.origin);
+                context.print(`The agent is already loading on ${printable(sighting.origin)}.`);
             }
             const refused = sightings.value.find((sighting) => sighting.kind === 'refused');
             if (refused) {
@@ -242,7 +261,12 @@ async function waitForTheAgent(context: Context, accessToken: string): Promise<W
         }
         await clock.sleep(SIGHTINGS_EVERY_MILLISECONDS);
     }
-    context.print(`The agent was not seen loading within ${minutes} minutes. The change is in your files all the same.`);
+    if (alreadyLoadingOn.length > 0) {
+        const websites = alreadyLoadingOn.map((address) => printable(address)).join(', ');
+        context.print(`The agent loads on ${websites}, but it was not seen loading from the project that was just changed. The change is in your files all the same.`);
+    } else {
+        context.print(`The agent was not seen loading within ${minutes} minutes. The change is in your files all the same.`);
+    }
     context.print('To see why: open your website, open the browser\'s console (F12, or Option+Command+J on a Mac), and look for a line that starts with [ronza].');
     context.print('Typing Ronza(\'debug\') in the console prints a checklist.');
     context.print(troubleshootingAddress(context, null));
@@ -452,9 +476,17 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
                 const folders = repositoryRoot !== null && path.resolve(repositoryRoot) !== folder ? [folder, repositoryRoot] : [folder];
                 manifestSnapshot = snapshotFiles(folders.flatMap((manifestFolder) => ['package.json', ...LOCKFILE_NAMES].map((name) => path.join(manifestFolder, name))));
                 print(`Adding the package: ${packageCommandText}`);
-                if (!(await environment.runPackageManager(packageCommand.command, packageCommand.args, folder))) {
+                // A package manager that cannot even be started is a failure like one that exits with an error.
+                let added = false;
+                let why = '';
+                try {
+                    added = await environment.runPackageManager(packageCommand.command, packageCommand.args, folder);
+                } catch (error) {
+                    why = ` (${error instanceof Error ? error.message : String(error)})`;
+                }
+                if (!added) {
                     manifestSnapshot.restore();
-                    print(`The package was not added: "${packageCommandText}" failed. Nothing was changed. Run it yourself to see why, or run the installer with --no-package-install.`);
+                    print(`The package was not added: "${packageCommandText}" failed${why}. Nothing was changed. Run it yourself to see why, or run the installer with --no-package-install.`);
                     return EXIT_CODE.failed;
                 }
             } else {
