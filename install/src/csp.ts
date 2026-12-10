@@ -36,25 +36,32 @@ const TEST_FOLDERS = new Set(['test', 'tests', '__tests__', '__mocks__', 'spec',
  *
  *   - a header named Content-Security-Policy handed to a call (`setHeader`, `res.set`, `res.header`,
  *     `headers.set`, `writeHead`, PHP's `header`);
- *   - in a server's code, the header's name as a key WITH a policy for a value (`'Content-Security-Policy':
- *     "default-src 'self'"`); or with a value kept elsewhere, but then only inside what sets a response's headers
- *     (`headers: { ... }`, `res.set({ ... })`), or beside a `value` in a framework's list of headers (`{ key:
- *     'Content-Security-Policy', value: policy }` in `next.config`). The name alone, in a list or a table of header
- *     names (a tool that checks other websites for it), sets nothing;
+ *   - in a server's code, the header's name WRITTEN: as a key that is given a value (`'Content-Security-Policy':
+ *     policy`, in a list of headers wherever it is kept, handed to a response there or later), assigned by its name
+ *     (`headers['Content-Security-Policy'] = policy`), or beside a `value` in a framework's list of headers
+ *     (`{ key: 'Content-Security-Policy', value: policy }` in `next.config`). See `whatAValueSays` for how the
+ *     value is read;
  *   - the same name anywhere in a file that is nothing but a host's or a server's headers (`_headers`,
  *     `netlify.toml`, `vercel.json`, nginx, Apache and Caddy files);
  *   - `<meta http-equiv="Content-Security-Policy">` in a page or a template;
  *   - helmet: its `contentSecurityPolicy` call or option, the directives it is given (`scriptSrc: [...]`, in
  *     whichever file they are kept), or helmet called with no word about a policy, which sends its own.
  *
+ * A missed policy costs more than a warning too many: the agent then silently does not load. So a name that is
+ * given a value is a policy unless what is there plainly says otherwise. Nothing is said only where the name is
+ * READ or LISTED, as in a tool that looks for the header in the answers of other websites: looked up
+ * (`headers.get(name)`, `headers[name]`), compared (`case 'content-security-policy':`), taken out of an answer
+ * (`const { 'content-security-policy': policy } = answer.headers`), an entry of a list of names, or a key whose
+ * value cannot be a header's value (a label, an object of notes, a function that checks it, a type).
+ *
  * `Content-Security-Policy-Report-Only` only reports and blocks nothing: it is not one.
  */
 const HEADER_NAME = 'Content-Security-Policy(?!-Report-Only)';
 const HEADER_SET_BY_A_CALL = new RegExp(`(?:setHeader|writeHead|\\.set|\\.header|\\.append|\\bheader)\\s*\\(\\s*["'\`]${HEADER_NAME}`, 'i');
-const HEADER_AS_A_KEY = new RegExp(`["'\`]${HEADER_NAME}["'\`]\\s*:`, 'gi');
+const HEADER_AS_A_KEY = new RegExp(`["'\`]${HEADER_NAME}["'\`]\\s*\\]?\\s*:`, 'gi');
+/** `headers['Content-Security-Policy'] = ...`: written by its name. */
+const HEADER_ASSIGNED = new RegExp(`\\[\\s*["'\`]${HEADER_NAME}["'\`]\\s*\\]\\s*=(?![=>])`, 'gi');
 const HEADER_AS_A_NAMED_KEY = new RegExp(`\\bkey\\s*:\\s*["'\`]${HEADER_NAME}["'\`]`, 'gi');
-/** What sets the headers of a response, just before a list of them: `headers: {`, `headers({`, `new Headers({`, `res.set({`, `writeHead(200, {`. */
-const SETS_RESPONSE_HEADERS = /\bheaders\s*[:(]|new Headers\s*\(|\.set\s*\(|setHeader|writeHead|\.header\s*\(/;
 const HEADER_IN_A_HEADERS_FILE = new RegExp(HEADER_NAME, 'i');
 const META_TAG = new RegExp(`http-?equiv\\s*=\\s*(?:\\{\\s*)?["'\`]?${HEADER_NAME}`, 'i');
 const HELMET_POLICY = /\bhelmet\.contentSecurityPolicy\s*\(|\bcontentSecurityPolicy\s*\(|\bcontentSecurityPolicy\s*:(?!\s*false\b)/;
@@ -119,25 +126,151 @@ function helmetRestricts(text: string, major: number | null): boolean {
     return RESTRICTING_DIRECTIVE.test(text) || addsItsOwn || !ANY_DIRECTIVE.test(text);
 }
 
-/** How much of the text before a key is read for what the list of headers belongs to, and how much after it for its value. */
-const BEFORE_A_KEY = 200;
-const LINES_OF_A_VALUE = 3;
+/** How much of the text around `key: 'Content-Security-Policy'` is read for the `value` beside it. */
+const AROUND_A_NAMED_KEY = 200;
+/** The most text one value is read for: a value longer than this is not a header's. */
+const LONGEST_VALUE = 20_000;
+/** How many names a value is followed through to where it is kept (`policy`, then `directives`). */
+const NAMES_FOLLOWED = 3;
 
 /**
- * What the header's name as a key says, in a server's code: true when a policy that restricts scripts or frames is
- * set there (or one whose text is kept elsewhere), false when nothing of the kind is: a policy that restricts
- * neither, or no policy at all (a table of names).
+ * Where the code that starts at `from` ends: the position of the first character, outside strings, comments and
+ * brackets, that `stops` says ends it, or of the bracket that closes what the code is in. Strings, template
+ * literals and comments are passed over whole, and brackets nest.
  */
-function headerAsAKeyRestricts(text: string): boolean {
+function endOfCode(text: string, from: number, stops: (character: string, index: number) => boolean): number {
+    let depth = 0;
+    const last = Math.min(text.length, from + LONGEST_VALUE);
+    for (let index = from; index < last; index += 1) {
+        const character = text[index];
+        if (character === '"' || character === '\'' || character === '`') {
+            index += 1;
+            while (index < last && text[index] !== character && (character === '`' || text[index] !== '\n')) index += text[index] === '\\' ? 2 : 1;
+        } else if (character === '/' && text[index + 1] === '/') {
+            const lineEnd = text.indexOf('\n', index);
+            index = lineEnd === -1 ? last : lineEnd - 1;
+        } else if (character === '/' && text[index + 1] === '*') {
+            const commentEnd = text.indexOf('*/', index + 2);
+            index = commentEnd === -1 ? last : commentEnd + 1;
+        } else if (character === '(' || character === '[' || character === '{') {
+            depth += 1;
+        } else if (character === ')' || character === ']' || character === '}') {
+            if (depth === 0) return index;
+            depth -= 1;
+        } else if (depth === 0 && stops(character, index)) {
+            return index;
+        }
+    }
+    return last;
+}
+
+/** The value of an entry of an object: up to the comma that ends the entry, or the brace that closes the object. */
+function valueOfAnEntry(text: string, from: number): string {
+    return text.slice(from, endOfCode(text, from, (character) => character === ',' || character === ';'));
+}
+
+/** The value of a statement (`name = ...`): up to its semicolon, or the end of a line where nothing is left open. */
+function valueOfAStatement(text: string, from: number): string {
+    const end = endOfCode(text, from, (character, index) => {
+        if (character === ';') return true;
+        if (character !== '\n') return false;
+        // A line that ends in an operator, or is followed by one, goes on.
+        const before = text.slice(from, index).trimEnd();
+        const after = text.slice(index, index + 200).trimStart();
+        return before !== '' && !/[+\-*/%.,=?:&|<>([{]$/.test(before) && !/^[+\-*/%.,?:&|)\]}]/.test(after);
+    });
+    return text.slice(from, end);
+}
+
+/** A value that is a function: it checks a header, it is not one. */
+const A_FUNCTION = /^(?:async\s+)?(?:function\b|\([^()]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)/;
+/** A value that is a type, in TypeScript: `string`, `string | undefined`, `string[]`. */
+const A_TYPE = /^(?:string|number|boolean|unknown|any|never|null|undefined)(?:\[\])?(?:\s*\|\s*(?:string|number|boolean|unknown|any|never|null|undefined)(?:\[\])?)*$/;
+/** A value written out in full with no policy in it: text, a number, `true`, `null`. */
+const A_PLAIN_VALUE = /^(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\$]|\\.)*`|-?\d[\d._]*|true|false|null|undefined)$/;
+const STRINGS = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g;
+const TEMPLATE = /`(?:[^`\\]|\\.)*`/g;
+const NAME_IN_CODE = /(?<![.\w$])[A-Za-z_$][\w$]*/g;
+const NOT_A_NAME = new Set(['new', 'await', 'typeof', 'void', 'true', 'false', 'null', 'undefined', 'this', 'as', 'in', 'of', 'instanceof']);
+
+/** The names a piece of code uses: what is left when its text is taken out (what a template literal puts in stays). */
+function namesIn(code: string): string[] {
+    const withoutText = code.replace(STRINGS, '""').replace(TEMPLATE, (template) => [...template.matchAll(/\$\{([^}]*)\}/g)].map((match) => match[1]).join(' '));
+    return [...new Set(withoutText.match(NAME_IN_CODE) ?? [])].filter((name) => !NOT_A_NAME.has(name));
+}
+
+/** What a name is declared as in this file: the code after `const name =`, `function` for a function, or null when it comes from elsewhere. */
+function declaredAs(text: string, name: string): string | null {
+    const escaped = name.replace(/[$]/g, '\\$');
+    if (new RegExp(`\\bfunction\\s+${escaped}\\s*\\(`).test(text)) return 'function';
+    const declared = new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*(?::[^=;]+)?=(?![=>])`).exec(text);
+    return declared ? valueOfAStatement(text, declared.index + declared[0].length) : null;
+}
+
+/**
+ * What the value a header's name is given says:
+ *
+ *   - `restricts`: a policy that restricts scripts or frames is in it;
+ *   - `does-not-restrict`: a policy is in it, and it restricts neither;
+ *   - `not-a-policy`: it cannot be a header's value (a function, a type, an object with no directive in it), or it
+ *     is written out in full and no policy is in it (a label): the name is listed, not set;
+ *   - `elsewhere`: it is kept where it cannot be read (another file, a function's answer, a setting).
+ *
+ * The value is read whole, to the end of its expression, however many lines that is. A name in it is followed to
+ * where this file declares it (`const policy = [...]`), a few names deep.
+ */
+type ValueSays = 'restricts' | 'does-not-restrict' | 'not-a-policy' | 'elsewhere';
+
+function whatAValueSays(value: string, text: string, followed: number = 0): ValueSays {
+    const code = value.trim();
+    if (A_FUNCTION.test(code) || A_TYPE.test(code)) return 'not-a-policy';
+    if (RESTRICTING_DIRECTIVE.test(code)) return 'restricts';
+    if (ANY_DIRECTIVE.test(code)) return 'does-not-restrict';
+    if (code === '' || A_PLAIN_VALUE.test(code) || code.startsWith('{')) return 'not-a-policy';
+    const names = namesIn(code);
+    // A list written out in full, with no policy in it.
+    if (names.length === 0) return 'not-a-policy';
+    if (followed >= NAMES_FOLLOWED) return 'elsewhere';
+    let allAreRead = true;
+    let somePolicy = false;
+    for (const name of names) {
+        const declared = declaredAs(text, name);
+        const says = declared === null ? 'elsewhere' : whatAValueSays(declared, text, followed + 1);
+        if (says === 'restricts') return 'restricts';
+        // The value is that name and nothing more: it says what the name says.
+        if (says === 'not-a-policy' && code === name) return 'not-a-policy';
+        if (says === 'elsewhere') allAreRead = false;
+        if (says === 'does-not-restrict') somePolicy = true;
+    }
+    return allAreRead && somePolicy ? 'does-not-restrict' : 'elsewhere';
+}
+
+/** A value that restricts, or one that cannot be read: both are warned about, the second because it may. */
+function mayRestrict(says: ValueSays): boolean {
+    return says === 'restricts' || says === 'elsewhere';
+}
+
+/**
+ * What the header's name says where it is written in a server's code: true when a policy that restricts scripts or
+ * frames is set there, or one whose text cannot be read; false when the name is only read or listed, or the policy
+ * restricts neither.
+ */
+function headerIsWrittenAndRestricts(text: string): boolean {
     for (const match of text.matchAll(HEADER_AS_A_KEY)) {
-        const value = text.slice(match.index + match[0].length).split('\n').slice(0, LINES_OF_A_VALUE).join('\n');
-        if (RESTRICTING_DIRECTIVE.test(value)) return true;
-        // No policy for a value: it is kept elsewhere, and counts only inside what sets a response's headers.
-        if (!ANY_DIRECTIVE.test(value) && SETS_RESPONSE_HEADERS.test(text.slice(Math.max(0, match.index - BEFORE_A_KEY), match.index))) return true;
+        // Not a key: a name that is compared with (`case 'content-security-policy':`) or chosen (`x ? 'a' : 'b'`).
+        if (/(?:\bcase|\?)\s*$/.test(text.slice(Math.max(0, match.index - 40), match.index))) continue;
+        const after = match.index + match[0].length;
+        // Taken out of an answer's headers (`const { 'content-security-policy': policy } = answer.headers`): read.
+        const closes = endOfCode(text, after, () => false);
+        if (text[closes] === '}' && /^\s*=(?![=>])/.test(text.slice(closes + 1, closes + 40))) continue;
+        if (mayRestrict(whatAValueSays(valueOfAnEntry(text, after), text))) return true;
+    }
+    for (const match of text.matchAll(HEADER_ASSIGNED)) {
+        if (mayRestrict(whatAValueSays(valueOfAStatement(text, match.index + match[0].length), text))) return true;
     }
     for (const match of text.matchAll(HEADER_AS_A_NAMED_KEY)) {
         // `{ key: 'Content-Security-Policy', value: ... }`: a framework's list of headers. Without a value beside it, a table.
-        const entry = text.slice(Math.max(0, match.index - 100), match.index + match[0].length + BEFORE_A_KEY);
+        const entry = text.slice(Math.max(0, match.index - 100), match.index + match[0].length + AROUND_A_NAMED_KEY);
         if (/\bvalue\s*:/.test(entry) && (RESTRICTING_DIRECTIVE.test(text) || !ANY_DIRECTIVE.test(text))) return true;
     }
     return false;
@@ -149,7 +282,7 @@ function lineOfPolicy(text: string, fileName: string, major: () => number | null
     const usesHelmet = !isAHeadersFile && NAMES_HELMET.test(text) && (HELMET_POLICY.test(text) || HELMET_ALONE.test(text));
     // A header whose value is in this file is judged by its directives; one whose value is kept elsewhere is reported.
     const restricts = (headerIsSet && (RESTRICTING_DIRECTIVE.test(text) || !ANY_DIRECTIVE.test(text)))
-        || (SERVER_CODE.test(fileName) && headerAsAKeyRestricts(text))
+        || (SERVER_CODE.test(fileName) && headerIsWrittenAndRestricts(text))
         || (usesHelmet && helmetRestricts(text, major()))
         || (SERVER_CODE.test(fileName) && HELMET_DIRECTIVE.test(text));
     if (!restricts) return null;

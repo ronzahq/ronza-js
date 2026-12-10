@@ -154,6 +154,14 @@ export function pugExtendsTargets(source: string): string[] {
     });
 }
 
+/** Every file the template includes (`include partials/header`), as written, wherever in the template the line stands. */
+export function pugIncludeTargets(source: string): string[] {
+    return linesOf(source).flatMap((line) => {
+        const match = !line.insideText ? /^include\s+(\S.*)$/.exec(line.content) : null;
+        return match ? [match[1].trim()] : [];
+    });
+}
+
 /** True when the template declares a block for other templates to fill (`block content`): the mark of a layout. */
 export function declaresPugBlocks(source: string): boolean {
     return linesOf(source).some((line) => !line.insideText && /^block\s+(?!append\b|prepend\b)[\w-]+/.test(line.content));

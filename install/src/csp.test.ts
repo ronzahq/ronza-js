@@ -212,3 +212,89 @@ describe('a table of header names is not a policy', () => {
         expect(findContentSecurityPolicy(projectWith({ 'lib/headers.js': 'export const securityHeaders = {\n    "Content-Security-Policy": "frame-ancestors \'none\'",\n};\n' }))).toBeNull();
     });
 });
+
+describe('a policy that is written is found, wherever its value is kept', () => {
+    const SERVER = (middle: string[]) => ['const express = require(\'express\');', 'const app = express();', '', ...middle, '', 'app.listen(3000);', ''].join('\n');
+
+    it('in a list of headers kept in a variable and handed over later', () => {
+        const server = SERVER([
+            'const policy = ["default-src \'self\'", "script-src \'self\'", "frame-src \'none\'"].join(\'; \');',
+            'const headers = {',
+            '    \'X-Content-Type-Options\': \'nosniff\',',
+            '    \'Referrer-Policy\': \'same-origin\',',
+            '    \'Content-Security-Policy\': policy,',
+            '};',
+            '',
+            'app.use(function (request, response, next) {',
+            '    response.set(headers);',
+            '    next();',
+            '});',
+        ]);
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': server }))).toEqual({ file: 'app.js', line: 4 });
+    });
+
+    it('when the directive that matters comes many lines after the name', () => {
+        const server = SERVER([
+            'app.use(function (request, response, next) {',
+            '    response.set({',
+            '        \'X-Content-Type-Options\': \'nosniff\',',
+            '        \'Content-Security-Policy\': [',
+            '            "img-src \'self\' data:",',
+            '            "style-src \'self\'",',
+            '            "font-src \'self\'",',
+            '            "connect-src \'self\'",',
+            '            "script-src \'self\'",',
+            '            "frame-src \'none\'",',
+            '        ].join(\'; \'),',
+            '    });',
+            '    next();',
+            '});',
+        ]);
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': server }))).toEqual({ file: 'app.js', line: 7 });
+        // The same list in a table that nothing near it hands to a response: the value is a policy, so it is one.
+        const kept = 'export const securityHeaders = {\n    "Content-Security-Policy": [\n        "img-src *",\n        "style-src *",\n        "font-src *",\n        "media-src *",\n        "script-src \'self\'",\n    ].join("; "),\n};\n';
+        expect(findContentSecurityPolicy(projectWith({ 'lib/headers.js': kept }))).toEqual({ file: 'lib/headers.js', line: 2 });
+    });
+
+    it('when the value cannot be read here: a name given a value is a policy until shown otherwise', () => {
+        const imported = 'import { policy } from "./policy.js";\n\nexport const securityHeaders = {\n    "X-Frame-Options": "DENY",\n    "Content-Security-Policy": policy,\n};\n';
+        expect(findContentSecurityPolicy(projectWith({ 'lib/headers.js': imported }))).toEqual({ file: 'lib/headers.js', line: 5 });
+        const built = 'export function securityHeaders(nonce) {\n    return {\n        "Content-Security-Policy": buildPolicy(nonce),\n    };\n}\n';
+        expect(findContentSecurityPolicy(projectWith({ 'lib/headers.js': built }))).toEqual({ file: 'lib/headers.js', line: 3 });
+        const fromSettings = 'const headers = {};\nheaders["Content-Security-Policy"] = process.env.POLICY;\nmodule.exports = headers;\n';
+        expect(findContentSecurityPolicy(projectWith({ 'lib/headers.js': fromSettings }))).toEqual({ file: 'lib/headers.js', line: 2 });
+    });
+
+    it('when it is written into a list of headers by its name', () => {
+        const assigned = 'export function withPolicy(headers) {\n    headers[\'Content-Security-Policy\'] = "default-src \'self\'; script-src \'self\'";\n    return headers;\n}\n';
+        expect(findContentSecurityPolicy(projectWith({ 'lib/headers.js': assigned }))).toEqual({ file: 'lib/headers.js', line: 2 });
+    });
+
+    it('and is still nothing to warn about when the value, followed to where it is kept, restricts neither scripts nor frames', () => {
+        const kept = 'const policy = ["frame-ancestors \'none\'", "upgrade-insecure-requests"].join("; ");\nconst headers = {\n    "Content-Security-Policy": policy,\n};\nmodule.exports = headers;\n';
+        expect(findContentSecurityPolicy(projectWith({ 'lib/headers.js': kept }))).toBeNull();
+        const assigned = 'export function withPolicy(headers) {\n    headers["Content-Security-Policy"] = "frame-ancestors \'self\'";\n    return headers;\n}\n';
+        expect(findContentSecurityPolicy(projectWith({ 'lib/headers.js': assigned }))).toBeNull();
+    });
+});
+
+describe('a header name that is read or listed is not a policy', () => {
+    it('is nothing to warn about, in every shape a tool that checks other websites gives it', () => {
+        const reads = [
+            // Compared with, in a switch over the names of the headers of an answer.
+            'export function label(name) {\n    switch (name) {\n        case "content-security-policy":\n            return "CSP";\n        default:\n            return name;\n    }\n}\n',
+            // Taken out of the headers of an answer.
+            'export function read(answer) {\n    const { "content-security-policy": policy, "x-frame-options": frames } = answer.headers;\n    return { policy, frames };\n}\n',
+            // A table of what to say about each header, and one of how each is checked.
+            'export const notes = {\n    "content-security-policy": { label: "CSP", weight: 3 },\n    "x-frame-options": { label: "Frames", weight: 1 },\n};\n',
+            'export const checks = {\n    "content-security-policy": (value) => value.includes("default-src"),\n    "x-frame-options": (value) => value === "DENY",\n};\n',
+            'function hasPolicy(value) {\n    return Boolean(value);\n}\nexport const checks = {\n    "content-security-policy": hasPolicy,\n};\n',
+            // The shape of an answer, in TypeScript.
+            'export interface SecurityHeaders {\n    "content-security-policy": string;\n    "x-frame-options": string | undefined;\n}\n',
+            // Looked up by its name.
+            'export function grade(answer) {\n    return answer.headers["content-security-policy"] ? "A" : "F";\n}\n',
+            'export const label = found ? "Content-Security-Policy" : "none";\n',
+        ];
+        for (const read of reads) expect(findContentSecurityPolicy(projectWith({ 'lib/headers.ts': read })), read).toBeNull();
+    });
+});

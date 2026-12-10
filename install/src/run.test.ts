@@ -2505,3 +2505,115 @@ describe('a website that sends a Content Security Policy', () => {
         }
     });
 });
+
+describe('a layout whose sign-in form is in a file it includes', () => {
+    const ASK = 'Add the agent to a layout that holds a sign-in form? (y/N) ';
+    const SAID = 'Every page of this website has a sign-in form, in views/partials/header.pug (it has a password field), which views/layout.pug includes. The line goes into views/layout.pug, so the agent will be on pages that show that form.';
+    const HOW_TO_GO_ON = 'Run again with --include-sensitive-pages to add it.';
+    const A_REAL_RUN = 'Without --dry-run this is asked first: "Add the agent to a layout that holds a sign-in form?" With --yes, or with no terminal, it is not asked: nothing is changed, and the run ends with "Run again with --include-sensitive-pages to add it."';
+
+    function websiteWithALoginBoxInItsHeader(): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', dependencies: { express: '^4.19.0', pug: '^3.0.0' } }));
+        write(folder, 'views/layout.pug', 'doctype html\nhtml\n  head\n    title Site\n  body\n    include partials/header\n    block content\n');
+        write(folder, 'views/partials/header.pug', 'header\n  a(href="/") Home\n  form.login-box(action="/login", method="post")\n    input(type="email", name="email")\n    input(type="password", name="password")\n    button Log in\n');
+        for (const name of ['home', 'pricing', 'contact', 'blog', 'about']) write(folder, `views/${name}.pug`, `extends layout\n\nblock content\n  h1 ${name}\n`);
+        return folder;
+    }
+
+    it('is said with the name of the file the field is in, and asked about like a form in the layout itself', async () => {
+        const folder = websiteWithALoginBoxInItsHeader();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions[0]).toBe(ASK);
+        expect(outcome.output.indexOf(SAID)).toBeGreaterThan(-1);
+        expect(outcome.output.indexOf(SAID)).toBeLessThan(outcome.output.indexOf('The change ('));
+        expect(changedFiles(before, snapshotOfFolder(folder))).toEqual(['views/layout.pug']);
+    });
+
+    it('is not changed by --yes or with no terminal, and the last line says how to go on', async () => {
+        for (const [args, interactive] of [[UNATTENDED, false], [['--yes', '--no-wait'], true]] as Array<[string[], boolean]>) {
+            const folder = websiteWithALoginBoxInItsHeader();
+            const before = snapshotOfFolder(folder);
+            const outcome = await run(folder, args, { interactive });
+            expect(outcome.exitCode, args.join(' ')).toBe(1);
+            expect(outcome.questions).toEqual([]);
+            expect(outcome.output).toContain(SAID);
+            expect(outcome.output.trimEnd().split('\n').pop()).toBe(HOW_TO_GO_ON);
+            expect(snapshotOfFolder(folder)).toEqual(before);
+        }
+        const listed = await run(websiteWithALoginBoxInItsHeader(), ['--list-pages'], { interactive: false });
+        expect(listed.output).toContain('Shared files that hold a form, and are asked about (1):\n  views/layout.pug (it has a password field, in views/partials/header.pug)');
+    });
+
+    it('a dry run says what a real run would do about it, in one line, and still changes nothing', async () => {
+        const folder = websiteWithALoginBoxInItsHeader();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.exitCode).toBe(0);
+        expect(outcome.output).toContain(SAID);
+        expect(outcome.output.split('\n').filter((line) => line === A_REAL_RUN)).toHaveLength(1);
+        expect(outcome.output.indexOf(A_REAL_RUN)).toBeGreaterThan(outcome.output.indexOf('+++ b/views/layout.pug'));
+        expect(outcome.output.trimEnd().split('\n').pop()).toBe('Dry run: nothing was changed.');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        // The same line for a form in the layout itself, in the words of its own question; none where nothing is asked.
+        const shop = copyOfTestProject('astro');
+        write(shop, 'src/layouts/Layout.astro', testProjectFile('astro', 'src/layouts/Layout.astro').replace('<slot />', '<form><input autocomplete="cc-number" /></form>\n        <slot />'));
+        expect((await run(shop, ['--dry-run'], { interactive: false })).output).toContain('Without --dry-run this is asked first: "Add the agent to a layout that holds a payment form?" With --yes, or with no terminal, it is not asked: nothing is changed, and the run ends with "Run again with --include-sensitive-pages to add it."');
+        expect((await run(websiteWithALoginBoxInItsHeader(), ['--dry-run', '--include-sensitive-pages'], { interactive: false })).output).not.toContain('Without --dry-run');
+        expect((await run(copyOfTestProject('express-pug'), ['--dry-run'], { interactive: false })).output).not.toContain('Without --dry-run');
+    });
+
+    it('in an Astro or a Next.js layout the file is one it uses', async () => {
+        const folder = copyOfTestProject('nextjs');
+        write(folder, 'app/layout.tsx', `import { Header } from '../components/header';\n${testProjectFile('nextjs', 'app/layout.tsx').replace('{children}', '<Header />\n                {children}')}`);
+        write(folder, 'components/header.tsx', 'export function Header() {\n    return <header><input type="password" name="password" /></header>;\n}\n');
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.output).toContain('Every page of this website has a sign-in form, in components/header.tsx (it has a password field), which app/layout.tsx uses. The line goes into app/layout.tsx, so the agent will be on pages that show that form.');
+    });
+});
+
+describe('a Next.js app with more than one root layout', () => {
+    const SITE_LAYOUT = 'export default function RootLayout({ children }: { children: React.ReactNode }) {\n    return (\n        <html lang="en">\n            <body>{children}</body>\n        </html>\n    );\n}\n';
+    const PACKAGE_LAYOUT = 'import { AdminRoot } from \'some-admin-package/layouts\';\n\nexport default function AdminLayout({ children }: { children: React.ReactNode }) {\n    return <AdminRoot>{children}</AdminRoot>;\n}\n';
+    const SCREEN = 'export default function Page() {\n    return <h1>Page</h1>;\n}\n';
+    const PARTS = [
+        'Only a part of this app gets the agent, because the layout that is changed is not above every page:',
+        '  app/(site): gets the agent (1 page)',
+        '  app/(admin): does not get the agent (2 pages); its root layout is app/(admin)/layout.tsx, which is not changed',
+    ].join('\n');
+
+    function appWithTwoParts(): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', private: true, dependencies: { next: '16.0.7', react: '19.2.0', 'react-dom': '19.2.0' } }));
+        write(folder, 'app/(site)/layout.tsx', SITE_LAYOUT);
+        write(folder, 'app/(site)/page.tsx', SCREEN);
+        write(folder, 'app/(admin)/layout.tsx', PACKAGE_LAYOUT);
+        write(folder, 'app/(admin)/admin/page.tsx', SCREEN);
+        write(folder, 'app/(admin)/admin/users/page.tsx', SCREEN);
+        return folder;
+    }
+
+    it('does not say that the agent will be on an administrator screen it will not be on; it says which part gets the agent', async () => {
+        const outcome = await run(appWithTwoParts(), ['--dry-run'], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).toContain('+++ b/app/(site)/layout.tsx');
+        expect(outcome.output).not.toContain('will be on them too');
+        expect(outcome.output).not.toContain('for the whole app');
+        expect(outcome.output).toContain(PARTS);
+        expect(outcome.output.indexOf(PARTS)).toBeLessThan(outcome.output.indexOf('Dry run: nothing was changed.'));
+        const listed = await run(appWithTwoParts(), ['--list-pages'], { interactive: false });
+        expect(listed.output).toContain('Parts of the app that do not get the agent (1):\n  app/(admin) (2 pages; its root layout is app/(admin)/layout.tsx)');
+        expect(listed.output).not.toContain('which get the agent too');
+    });
+
+    it('names the sign-in screens of the part that gets the agent, as screens of that part', async () => {
+        const folder = appWithTwoParts();
+        write(folder, 'app/(site)/login/page.tsx', SCREEN);
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.output).toContain('The part that gets the agent has sign-in, payment or administrator screens (app/(site)/login/page.tsx). The agent is rendered once for that part, so it will be on them too. To keep its launcher off a screen, call Ronza(\'hide\') there, or render the agent only in the public part of the app.');
+        expect(outcome.output).not.toContain('admin/page.tsx');
+        expect(outcome.output).not.toContain('for the whole app');
+    });
+});

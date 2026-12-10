@@ -103,11 +103,15 @@ Words that ordinary pages have too (`password`, `card`, `payment`, `billing`, `s
 are ordinary pages unless such a field is in them. A wrong guess costs nothing: the page is named, and you can add
 the line to it by hand.
 
-A layout or partial that holds such a form itself (a login box in the header of every page) is another matter:
-its pages are ordinary pages. The plan says so before the diff, "Every page of this website has a sign-in form, in
-views/layout.pug (it has a password field)", and asks "Add the agent to a layout that holds a sign-in form?", where
-the answer is no unless you say yes. `--yes` does not answer it: with no terminal, or with `--yes`, nothing is
-changed and the last line says to run again with `--include-sensitive-pages`.
+A layout or partial that holds such a form (a login box in the header of every page) is another matter: its
+pages are ordinary pages. The form may be in the file itself or in a file it includes: a Pug `include` is followed
+through every include below it, and the components an Astro or Next.js layout imports from the project are
+followed two imports deep. The plan says so before the diff and names the file the field is in, "Every page of
+this website has a sign-in form, in views/partials/header.pug (it has a password field), which views/layout.pug
+includes", and asks "Add the agent to a layout that holds a sign-in form?", where the answer is no unless you say
+yes. `--yes` does not answer it: with no terminal, or with `--yes`, nothing is changed and the last line says to
+run again with `--include-sensitive-pages`. A dry run asks nothing, so it says in one line that a real run asks
+this and what `--yes` does.
 
 A layout or partial that mostly such pages use is not offered at all. One that a few of them share with the rest
 of the website is used, and the plan names those pages: the line will be on them too, because they share the file.
@@ -115,6 +119,11 @@ of the website is used, and the plan names those pages: the line will be on them
 whole app, so the plan names the app's sign-in, payment and administrator screens (route and page files, by the
 same rule) and says how to keep the launcher off one: `Ronza('hide')` there, or render the agent only in the
 public part of the app.
+
+A Next.js app can have more than one root layout (route groups with a layout each). The agent is on the pages
+below the layout that is changed and on no others, so the plan then says which parts of the app get the agent and
+which do not, with the root layout each of those has instead, and it names only the sign-in and administrator
+screens of the part that gets the agent.
 
 ### Large projects
 
@@ -137,9 +146,13 @@ A website that sends a Content Security Policy blocks the agent until the policy
 a policy in the project (helmet in any file of a server, a `Content-Security-Policy` header set in server code, in
 `next.config` or a Next.js middleware, or in a host's headers file, a meta tag) and, when it finds one that does
 not name both, says so with the file and the line, before the yes and again at the end. A header set on one route
-is reported as "on some pages". Only a policy that is being set for this website's own answers counts: text that merely looks like
-one (a list of example headers), or a table of header names in a tool that checks other websites, does not, nor does `helmet()` with no word about a policy in a helmet older than version 4, which
-sent none. A policy that restricts neither scripts nor frames (`frame-ancestors` alone) is not reported. It never changes the policy: add the two addresses there yourself.
+is reported as "on some pages". A header that is written counts wherever its value is kept: in a list of headers
+held in a variable and handed to the response later, or with a value the installer cannot read (another file, a
+function), because a policy it missed would block the agent without a word. Nothing is said where the name is only
+read or listed, as in a tool that checks other websites for it (a table of header names, a lookup, a comparison),
+for text that merely looks like a policy (a list of example headers), or for `helmet()` with no word about a policy
+in a helmet older than version 4, which sent none. A policy that restricts neither scripts nor frames
+(`frame-ancestors` alone) is not reported. It never changes the policy: add the two addresses there yourself.
 
 ### Replacing the agent
 

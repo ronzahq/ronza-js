@@ -307,7 +307,33 @@ function printSensitiveScreens(context: Context, plan: ChangesPlan): void {
     if (screens.length === 0) return;
     const names = screens.slice(0, SCREENS_NAMED).map(shown).join(', ') + (screens.length > SCREENS_NAMED ? ` and ${screens.length - SCREENS_NAMED} more` : '');
     if (screens.length > SCREENS_NAMED) context.lists.cut = true;
-    context.print(`This app also has sign-in, payment or administrator screens (${names}). The agent is rendered once for the whole app, so it will be on them too. To keep its launcher off a screen, call Ronza('hide') there, or render the agent only in the public part of the app.`);
+    // "For the whole app" only when it is: with a part of the app under another root layout, the screens are this part's.
+    const opening = plan.partsOfTheApp
+        ? `The part that gets the agent has sign-in, payment or administrator screens (${names}). The agent is rendered once for that part`
+        : `This app also has sign-in, payment or administrator screens (${names}). The agent is rendered once for the whole app`;
+    context.print(`${opening}, so it will be on them too. To keep its launcher off a screen, call Ronza('hide') there, or render the agent only in the public part of the app.`);
+    context.print('');
+}
+
+function countOfPages(count: number): string {
+    return `${count} page${count === 1 ? '' : 's'}`;
+}
+
+/**
+ * A Next.js app of which only a part gets the agent (route groups with a root layout each, and one of them
+ * changed): said plainly, part by part, so that nobody looks for the agent on a page it was never put on.
+ */
+function printPartsOfTheApp(context: Context, plan: ChangesPlan): void {
+    const parts = plan.partsOfTheApp;
+    if (!parts) return;
+    const one = parts.withTheAgent.length === 1;
+    context.print(`Only a part of this app gets the agent, because the layout${one ? ' that is' : 's that are'} changed ${one ? 'is' : 'are'} not above every page:`);
+    for (const part of parts.withTheAgent) context.print(`  ${shown(part.folder)}: gets the agent (${countOfPages(part.pages)})`);
+    for (const part of parts.withoutIt.slice(0, MOST_FILES_NAMED)) {
+        const why = part.rootLayout === null ? 'no layout of the app is above it' : `its root layout is ${shown(part.rootLayout)}, which is not changed`;
+        context.print(`  ${shown(part.folder)}: does not get the agent (${countOfPages(part.pages)}); ${why}`);
+    }
+    if (parts.withoutIt.length > MOST_FILES_NAMED) printAndMore(context, parts.withoutIt.length - MOST_FILES_NAMED);
     context.print('');
 }
 
@@ -366,19 +392,32 @@ function printSharedPlace(context: Context, plan: ChangesPlan): void {
     context.print('');
 }
 
+/** How a shared file has the file its form is in: a Pug template includes it; a layout of components uses it. */
+function howItHolds(file: string): string {
+    return /\.(pug|jade)$/.test(file) ? 'includes' : 'uses';
+}
+
 /**
- * A shared file that holds a sign-in form itself (a login box in the header of every page): the plan says so before
- * the diff, because the line in that file puts the agent on pages that show the form.
+ * A shared file that holds a sign-in form (a login box in the header of every page), itself or in a file it
+ * includes: the plan says so before the diff, and names the file the field is in, because the line in the shared
+ * file puts the agent on pages that show the form.
  */
 function printFormsInSharedFiles(context: Context, plan: ChangesPlan): void {
     const forms = plan.formsInSharedFiles ?? [];
-    // "Every page of this website" when the file is the one place the line goes; otherwise the pages of each file.
-    const whose = plan.changes.length === 1 ? 'Every page of this website' : 'Every page that uses this file';
+    // "Every page of this website" when the file is the one place the line goes (a file the installer adds beside
+    // it is not a place), and all of the app is below it; otherwise the pages of each file.
+    const onePlace = plan.changes.filter((change) => change.before !== null).length === 1 && !plan.partsOfTheApp;
+    const whose = onePlace ? 'Every page of this website' : 'Every page that uses this file';
     for (const shared of forms) {
-        context.print(`${whose} has ${shared.form}, in ${shown(shared.file)} (${shared.why}). The line goes into that file, so the agent will be on pages that show that form.`);
+        context.print(shared.heldIn === undefined
+            ? `${whose} has ${shared.form}, in ${shown(shared.file)} (${shared.why}). The line goes into that file, so the agent will be on pages that show that form.`
+            : `${whose} has ${shared.form}, in ${shown(shared.heldIn)} (${shared.why}), which ${shown(shared.file)} ${howItHolds(shared.file)}. The line goes into ${shown(shared.file)}, so the agent will be on pages that show that form.`);
     }
     if (forms.length > 0) context.print('');
 }
+
+/** The last line of a run that left such a file alone because nobody could be asked. */
+const HOW_TO_ADD_IT_ALL_THE_SAME = 'Run again with --include-sensitive-pages to add it.';
 
 /** The question about such a file, in its own words. Null when the plan has none. */
 function questionAboutForms(plan: ChangesPlan): string | null {
@@ -419,6 +458,7 @@ function showChange(context: Context, plan: ChangesPlan, packageCommand: Package
     const sharedFiles = (plan.sharedWithSensitive ?? []).filter((entry) => entry.file !== plan.sharedPlace?.file);
     for (const entry of sharedFiles) printSharedWithSensitive(context, plan, entry.file);
     if (sharedFiles.length > 0) context.print('');
+    printPartsOfTheApp(context, plan);
     printSensitiveScreens(context, plan);
     // Never passed over in silence: a page that does not get the agent is named here, before the yes.
     printSeparateProjects(context, plan);
@@ -459,11 +499,13 @@ function listEveryPage(context: Context, plan: ChangesPlan): void {
         print('');
     }
     list('Would be changed', plan.changes.map((change) => change.path));
-    list('Shared files that hold a form themselves, and are asked about', (plan.formsInSharedFiles ?? []).map((shared) => `${shared.file} (${shared.why})`));
+    list('Shared files that hold a form, and are asked about', (plan.formsInSharedFiles ?? []).map((shared) => `${shared.file} (${shared.why}${shared.heldIn === undefined ? '' : `, in ${shared.heldIn}`})`));
     for (const place of plan.otherPlaces ?? []) {
         list(place.partial === null ? 'Not covered, pages that include no shared partial' : `Not covered, pages that include ${place.partial}`, place.pages);
     }
     list('Sign-in, payment or administrator screens, which get the agent too', plan.sensitiveScreens ?? []);
+    list('Parts of the app that get the agent', (plan.partsOfTheApp?.withTheAgent ?? []).map((part) => `${part.folder} (${countOfPages(part.pages)})`));
+    list('Parts of the app that do not get the agent', (plan.partsOfTheApp?.withoutIt ?? []).map((part) => `${part.folder} (${countOfPages(part.pages)}; ${part.rootLayout === null ? 'no layout of the app is above it' : `its root layout is ${part.rootLayout}`})`));
     list('Left alone', plan.notPicked.map((file) => `${file.path} (${file.why})`));
     list('Left alone, sign-in, payment and administrator pages', (plan.sensitivePages ?? []).map((page) => `${page.path} (${page.why})`));
     for (const shared of plan.sharedWithSensitive ?? []) {
@@ -1002,7 +1044,10 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     }
     const commandShown = packageCommand === null ? null : packageCommandText(packageCommand);
     showChange(context, plan, packageCommand);
+    const aboutForms = questionAboutForms(plan);
     if (options.dryRun) {
+        // A dry run asks nothing, so it says what a real run would ask, and what --yes does about it.
+        if (aboutForms !== null) print(`Without --dry-run this is asked first: "${aboutForms.replace(/ \(y\/N\) $/, '')}" With --yes, or with no terminal, it is not asked: nothing is changed, and the run ends with "${HOW_TO_ADD_IT_ALL_THE_SAME}"`);
         print('Dry run: nothing was changed.');
         return EXIT_CODE.done;
     }
@@ -1010,10 +1055,9 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     // A shared file that holds a sign-in form has a question of its own, whose answer is no unless it is a yes.
     // --yes is not that answer: it says yes to a change, not to an agent beside a sign-in form. Without a person to
     // ask, nothing is changed, and the last line says how to go on.
-    const aboutForms = questionAboutForms(plan);
     if (aboutForms !== null && (!terminal.interactive || options.yes)) {
         print('Nothing was changed.');
-        print('Run again with --include-sensitive-pages to add it.');
+        print(HOW_TO_ADD_IT_ALL_THE_SAME);
         return EXIT_CODE.failed;
     }
     if (isAVeryLargeChange(plan) && !options.allowManyFiles) {

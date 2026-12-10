@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { isFile, listFiles, readText } from './files.ts';
+import { importedProjectFiles } from './imports.ts';
 import type { InstallValues } from './install-values.ts';
 import { addChatToLayout, addWidgetToEntry, chatComponentSource, rendersTheHtmlElement, styleOfSource } from './jsx.ts';
 import { generatorOfPage, hasABodyOfItsOwn, insertAboveClosingBody, isAGeneratorTemplate, isAnAmpPage, isAWholeDocument } from './markup.ts';
@@ -7,7 +8,7 @@ import {
     htmlPages, MOST_HTML_PAGES, nextAppFolder, nextLayouts, otherKindOfProject, readProject, separateProjectsBelow, staticSiteGenerator,
     type RuleName, type SeparateProject,
 } from './project.ts';
-import { addScriptToPugBody, appendToPugPartial, countPugBodies, declaresPugBlocks, includesAtTheEndOfBody, pugExtendsTargets } from './pug.ts';
+import { addScriptToPugBody, appendToPugPartial, countPugBodies, declaresPugBlocks, includesAtTheEndOfBody, pugExtendsTargets, pugIncludeTargets } from './pug.ts';
 import { formInAFile, whySensitive, whySensitiveByName } from './sensitive.ts';
 
 /**
@@ -83,11 +84,18 @@ export type RulePlan =
         readonly websiteMayBe?: SeparateProject & { readonly templates: number };
         /**
          * Files in the plan that many pages share (a layout, a partial) and that hold a sign-in, payment or
-         * one-time code form themselves: a login box in the header of every page. Such a website's pages are
-         * ordinary pages, so the file is not left alone; the plan says what it holds, and a person is asked in so
-         * many words before the agent goes onto pages that show that form. Absent with `includeSensitivePages`.
+         * one-time code form: a login box in the header of every page, written in the file itself or in a file it
+         * includes. Such a website's pages are ordinary pages, so the file is not left alone; the plan says what
+         * it holds, and a person is asked in so many words before the agent goes onto pages that show that form.
+         * Absent with `includeSensitivePages`.
          */
         readonly formsInSharedFiles?: readonly FormInASharedFile[];
+        /**
+         * For a Next.js app of which only a part gets the agent: the layout that is changed is not above every
+         * page (route groups with a root layout each, of which one is changed). The folders whose pages get the
+         * agent, and the folders whose pages do not, each with the root layout its pages have instead.
+         */
+        readonly partsOfTheApp?: PartsOfTheApp;
     }
     /** Several places fit and the rule cannot tell which is right: a person chooses. */
     | { readonly kind: 'choose'; readonly what: string; readonly candidates: readonly string[] }
@@ -107,14 +115,66 @@ export interface FormInASharedFile {
     readonly why: string;
     /** "a sign-in form". */
     readonly form: string;
+    /** The file the field is in, when it is not `file` itself but one that `file` includes or imports. */
+    readonly heldIn?: string;
 }
 
-/** The shared files among `files` that hold a form themselves. */
-function formsIn(files: readonly string[], kind: FormInASharedFile['kind'], sourceOf: (file: string) => string | null | undefined): FormInASharedFile[] {
+export interface PartsOfTheApp {
+    readonly withTheAgent: ReadonlyArray<{ readonly folder: string; readonly pages: number }>;
+    /** `rootLayout` is the topmost layout above the folder's pages, or null when no layout is. */
+    readonly withoutIt: ReadonlyArray<{ readonly folder: string; readonly pages: number; readonly rootLayout: string | null }>;
+}
+
+/** How a shared file's other files are found, for the form it may hold through them. */
+interface FilesItUses {
+    /** The project files one file includes or imports. */
+    readonly of: (file: string) => readonly string[];
+    /** How many files away from the shared file is still looked at. */
+    readonly atMost: number;
+}
+
+/** The most files one shared file is followed through. A layout uses a handful; this only bounds a tangle. */
+const MOST_FILES_FOLLOWED = 500;
+/** A layout's components are followed this many imports deep: the header it renders, and what the header renders. */
+const IMPORTS_FOLLOWED = 2;
+
+/**
+ * The shared files among `files` that hold a form: in the file itself, or in a file it uses (a partial a Pug
+ * template includes, a component a layout imports), followed from file to file. The nearest file with a field is
+ * the one named. A file is looked at once, so files that include each other end the search and do not hang it.
+ */
+function formsIn(files: readonly string[], kind: FormInASharedFile['kind'], sourceOf: (file: string) => string | null | undefined, uses?: FilesItUses): FormInASharedFile[] {
     return files.flatMap((file) => {
-        const form = formInAFile(sourceOf(file) ?? '');
-        return form === null ? [] : [{ file, kind, ...form }];
+        const seen = new Set<string>([file]);
+        let level: readonly string[] = [file];
+        for (let away = 0; level.length > 0 && seen.size <= MOST_FILES_FOLLOWED; away += 1) {
+            for (const current of level) {
+                const form = formInAFile(sourceOf(current) ?? '');
+                if (form !== null) return [{ file, kind, ...form, ...(current === file ? {} : { heldIn: current }) }];
+            }
+            if (uses === undefined || away >= uses.atMost) break;
+            const next: string[] = [];
+            for (const current of level) {
+                for (const used of uses.of(current)) {
+                    if (seen.has(used)) continue;
+                    seen.add(used);
+                    next.push(used);
+                }
+            }
+            level = next;
+        }
+        return [];
     });
+}
+
+/** The files a component or a layout imports from the project, read when they are asked for and kept. */
+function importsOfTheProject(folder: string): { readonly sourceOf: (file: string) => string | null; readonly uses: FilesItUses } {
+    const sources = new Map<string, string | null>();
+    const sourceOf = (file: string) => {
+        if (!sources.has(file)) sources.set(file, readText(path.join(folder, file)));
+        return sources.get(file) ?? null;
+    };
+    return { sourceOf, uses: { of: (file) => importedProjectFiles(folder, file, sourceOf(file) ?? ''), atMost: IMPORTS_FOLLOWED } };
 }
 
 export interface PlanOptions {
@@ -390,7 +450,9 @@ function nextLayoutChange(folder: string, layout: string, source: string, values
  * Next.js with an app folder: the package, a new client component beside the root layout, rendered as the last
  * child of its `<body>` element. The root layout is the layout file that renders the `<html>` element, in whatever folder of the app
  * it is (`app/layout`, `app/[locale]/layout`, a route group). An app whose route groups have a root layout each has
- * several: they are named, and a person says which.
+ * several: they are named, and a person says which. When the layouts that are changed are not above every page of
+ * the app, the plan says which parts get the agent and which do not (`partsOfANextApp`), and the sign-in and
+ * administrator screens it names are those below a changed layout only.
  */
 function planNext(folder: string, values: InstallValues, chosen: readonly string[] | undefined, options: PlanOptions): RulePlan {
     if (nextAppFolder(folder) === null) return { kind: 'does-not-apply', why: 'There is no app folder (app or src/app).' };
@@ -419,13 +481,52 @@ function planNext(folder: string, values: InstallValues, chosen: readonly string
         toEdit = toEdit.filter((layout) => chosen.includes(layout));
         if (toEdit.length === 0) return { kind: 'does-not-apply', why: 'None of the root layouts was chosen.' };
     }
-    const sensitiveScreens = sensitiveScreensOfNext(folder);
-    // A root layout that holds a sign-in form itself puts it on every page: said, and asked about.
-    const forms = options.includeSensitivePages ? [] : formsIn(toEdit, 'layout', (layout) => rootLayouts.find((root) => root.layout === layout)?.source);
+    // The agent is rendered in the layouts that are changed, so it is on the pages below them and on no other:
+    // a screen under another root layout is not one "the agent will be on too".
+    const partsOfTheApp = partsOfANextApp(folder, toEdit);
+    const sensitiveScreens = sensitiveScreensOfNext(folder).filter((screen) => toEdit.some((layout) => isBelow(screen, layout)));
+    // A root layout that holds a sign-in form, itself or in a component it renders, puts it on every page: said, and asked about.
+    const imports = importsOfTheProject(folder);
+    const forms = options.includeSensitivePages ? [] : formsIn(toEdit, 'layout', imports.sourceOf, imports.uses);
     return {
         kind: 'changes', changes: toEdit.flatMap((layout) => editable.get(layout) ?? []), packageName: REACT_PACKAGE, leftOut, notPicked: [], separateProjects: [],
         ...(sensitiveScreens.length > 0 ? { sensitiveScreens } : {}),
         ...(forms.length > 0 ? { formsInSharedFiles: forms } : {}),
+        ...(partsOfTheApp === null ? {} : { partsOfTheApp }),
+    };
+}
+
+/** True for a file in the folder of a layout, or in a folder below it: the layout is rendered around it. */
+function isBelow(file: string, layout: string): boolean {
+    return file.startsWith(`${path.posix.dirname(layout)}/`);
+}
+
+/**
+ * Which parts of a Next.js app get the agent when the layouts that are changed are not above every page: null when
+ * they are, which is the usual app with one root layout. A part is a folder with a root layout of its own; its
+ * pages are the `page` files below it. The pages that are below no changed layout are grouped by the topmost layout
+ * above them, which is their root layout (a route group's own, a layout that was not chosen, or one that a package
+ * renders the html element for).
+ */
+function partsOfANextApp(folder: string, changedLayouts: readonly string[]): PartsOfTheApp | null {
+    const appFolder = nextAppFolder(folder);
+    if (appFolder === null) return null;
+    const pages = listFiles(folder, appFolder, { depth: 10, keep: (name) => /^page\.(tsx|jsx|js|ts|mdx|md)$/.test(name), atMost: 3000 });
+    const outside = pages.filter((page) => !changedLayouts.some((layout) => isBelow(page, layout)));
+    if (outside.length === 0) return null;
+    // Shortest path first: the topmost layout above a page is the first one found.
+    const layouts = nextLayouts(folder).sort((first, second) => (first.split('/').length - second.split('/').length) || first.localeCompare(second));
+    const groups = new Map<string, { folder: string; pages: number; rootLayout: string | null }>();
+    for (const page of outside) {
+        const rootLayout = layouts.find((layout) => isBelow(page, layout)) ?? null;
+        const partFolder = path.posix.dirname(rootLayout ?? page);
+        const group = groups.get(partFolder) ?? { folder: partFolder, pages: 0, rootLayout };
+        group.pages += 1;
+        groups.set(partFolder, group);
+    }
+    return {
+        withTheAgent: changedLayouts.map((layout) => ({ folder: path.posix.dirname(layout), pages: pages.filter((page) => isBelow(page, layout)).length })),
+        withoutIt: [...groups.values()].sort((first, second) => first.folder.localeCompare(second.folder)),
     };
 }
 
@@ -449,6 +550,8 @@ function importedAstroFile(fromFile: string, target: string, files: ReadonlySet<
  * Left alone and named: a document shown inside a frame; a sign-in, payment or administrator page that is a
  * document itself; and a document that mostly such pages use (the pages under `src/pages` that import it, directly
  * or through another file). A project of another kind in a folder below is named, and its files are not changed.
+ * A layout that holds a sign-in form, itself or in a component it imports (two imports deep), is changed, said and
+ * asked about.
  */
 function planAstro(folder: string, values: InstallValues, options: PlanOptions): RulePlan {
     const line = `<script is:inline async src="${values.scriptAddress}"></script>`;
@@ -487,6 +590,8 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
     const sensitivePages: SensitivePages = [];
     const sharedWithSensitive: SharedWithSensitive = [];
     const forms: FormInASharedFile[] = [];
+    // The components a layout renders (`.astro`, or a framework's), for the form one of them may hold.
+    const componentsOfTheProject = importsOfTheProject(folder);
     const isSensitive = (page: string) => !options.includeSensitivePages && whySensitive(page, sources.get(page) ?? null) !== null;
     for (const file of files) {
         const before = sources.get(file);
@@ -518,7 +623,7 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
         }
         changes.push({ path: file, before, after: result.text });
         if (sensitive.length > 0) sharedWithSensitive.push({ file, sensitive, of: itsPages.length });
-        if (isShared && !options.includeSensitivePages) forms.push(...formsIn([file], 'layout', () => before));
+        if (isShared && !options.includeSensitivePages) forms.push(...formsIn([file], 'layout', (used) => sources.get(used) ?? componentsOfTheProject.sourceOf(used), componentsOfTheProject.uses));
     }
     if (changes.length === 0) {
         if (leftOut.length === 0) return { kind: 'does-not-apply', why: sensitivePages.length > 0 ? onlySensitivePages(sensitivePages) : 'No file has a body tag of its own.' };
@@ -576,6 +681,8 @@ const FEWEST_TEMPLATES_OF_A_WEBSITE = 3;
  * of that kind with a body of its own is left alone and named. A layout or a partial that mostly such pages use
  * (more than half), and a partial whose own name is one of those words, is not offered at all, not even as a
  * question. A layout or partial that a few such pages share with the rest is used, and the plan names those pages.
+ * A layout or partial that holds a sign-in form, itself or in a file it includes (a header with a login box), is
+ * used too: its pages are ordinary pages. The plan says where the form is, and a person is asked about it.
  *
  * Left alone and named in every case: an email (by its folder or name), a page shown inside a frame, and a layout
  * that nothing extends. A project of another kind in a folder below (an app with its own package.json) is named and
@@ -649,7 +756,10 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
     // A layout is left alone for its name or for the pages that reach it, never for a form it holds: a login box in
     // the header of every page does not make those pages sign-in pages. That form is said, and asked about.
     const whyOfLayout = (layout: string) => (includeSensitive ? null : whySensitiveByName(layout) ?? (areMostlySensitive(pagesOfLayout.get(layout) ?? []) ? MOSTLY_SENSITIVE_PAGES : null));
-    const formsInShared = (files: readonly string[], kind: FormInASharedFile['kind']) => (includeSensitive ? [] : formsIn(files, kind, (file) => sources.get(file)));
+    // A layout or a partial holds a form that is in a file it includes too (a header with a login box), through
+    // however many includes.
+    const included: FilesItUses = { of: (file) => pugIncludeTargets(sources.get(file) ?? '').flatMap((target) => includedPartial(file, target, known) ?? []), atMost: Infinity };
+    const formsInShared = (files: readonly string[], kind: FormInASharedFile['kind']) => (includeSensitive ? [] : formsIn(files, kind, (file) => sources.get(file), included));
     const whyOfDocument = (template: string) => (allLayouts.includes(template) ? whyOfLayout(template) : whyOf(template));
     const layouts = allLayouts.filter((layout) => whyOfLayout(layout) === null);
     const pages = allPages.filter((page) => !isSensitive(page));

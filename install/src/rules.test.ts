@@ -1120,3 +1120,144 @@ describe('a page that is shown inside another page', () => {
         expect(astroPlan.notPicked).toEqual([{ path: 'src/pages/player.embed.astro', why: 'it is shown inside another page' }]);
     });
 });
+
+describe('a shared file that holds a sign-in form in a file it includes', () => {
+    const LAYOUT = 'doctype html\nhtml\n  head\n    title Site\n  body\n    include partials/header\n    block content\n';
+    const LOGIN_BOX = 'form.login-box(action="/login", method="post")\n  input(type="email", name="email")\n  input(type="password", name="password")\n  button Log in\n';
+
+    function websiteWithAHeader(header: string): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', dependencies: { express: '^4.19.0', pug: '^3.0.0' } }));
+        write(folder, 'views/layout.pug', LAYOUT);
+        write(folder, 'views/partials/header.pug', header);
+        for (const name of ['home', 'pricing', 'contact', 'blog', 'about']) write(folder, `views/${name}.pug`, `extends layout\n\nblock content\n  h1 ${name}\n`);
+        return folder;
+    }
+
+    it('Pug: a layout whose header partial has the login box holds the form, and the plan names the partial', () => {
+        const folder = websiteWithAHeader(`header\n  a(href="/") Home\n${LOGIN_BOX.replace(/^/gm, '  ').trimEnd()}\n`);
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['views/layout.pug']);
+        expect(plan.formsInSharedFiles).toEqual([{ file: 'views/layout.pug', kind: 'layout', why: 'it has a password field', form: 'a sign-in form', heldIn: 'views/partials/header.pug' }]);
+        expect(plan.sensitivePages).toBeUndefined();
+        const all = planRule('express-pug', folder, values(), undefined, { includeSensitivePages: true });
+        expect(all.kind === 'changes' ? all.formsInSharedFiles : 'x').toBeUndefined();
+    });
+
+    it('Pug: the form is followed through includes of includes, and files that include each other do not hang it', () => {
+        const folder = websiteWithAHeader('header\n  a(href="/") Home\n  include ../widgets/account\n');
+        write(folder, 'views/widgets/account.pug', 'include ../partials/header\ninclude mixins\ninclude login-box\n');
+        write(folder, 'views/widgets/mixins.pug', 'mixin button(label)\n  button= label\n');
+        write(folder, 'views/widgets/login-box.pug', LOGIN_BOX);
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.formsInSharedFiles).toEqual([{ file: 'views/layout.pug', kind: 'layout', why: 'it has a password field', form: 'a sign-in form', heldIn: 'views/widgets/login-box.pug' }]);
+
+        // A header with no form anywhere below it: nothing is said.
+        const plain = websiteWithAHeader('header\n  a(href="/") Home\n  include ../widgets/menu\n');
+        write(plain, 'views/widgets/menu.pug', 'include ../partials/header\nnav\n  a(href="/pricing") Pricing\n');
+        const plainPlan = planRule('express-pug', plain, values());
+        expect(plainPlan.kind === 'changes' ? plainPlan.formsInSharedFiles : 'x').toBeUndefined();
+    });
+
+    it('Pug: the partial that most pages include is followed the same way', () => {
+        const folder = emptyTemporaryFolder();
+        writeLargePugProject(folder);
+        write(folder, LARGE_PUG_PROJECT.mainPartial, 'include code_box\nscript(src="/js/site.js")\n');
+        write(folder, 'views/common/v3/code_box.pug', 'form.code\n    input(autocomplete="one-time-code")\n');
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual([LARGE_PUG_PROJECT.mainPartial]);
+        expect(plan.formsInSharedFiles).toEqual([{ file: LARGE_PUG_PROJECT.mainPartial, kind: 'partial', why: 'it has a one-time-code field', form: 'a one-time code form', heldIn: 'views/common/v3/code_box.pug' }]);
+    });
+
+    it('Astro: a layout holds the form of a component it imports, one or two files away, and no further', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'src/layouts/Site.astro', '---\nimport Header from \'../components/Header.astro\';\n---\n<html>\n    <body>\n        <Header />\n        <slot />\n    </body>\n</html>\n');
+        write(folder, 'src/components/Header.astro', '---\nimport LoginBox from \'./LoginBox.tsx\';\n---\n<header><LoginBox client:load /></header>\n');
+        write(folder, 'src/components/LoginBox.tsx', 'export default function LoginBox() {\n    return <form><input type="password" name="password" /></form>;\n}\n');
+        for (const name of ['index', 'about']) write(folder, `src/pages/${name}.astro`, '---\nimport Site from \'../layouts/Site.astro\';\n---\n<Site><h1>Page</h1></Site>\n');
+        const plan = planRule('astro', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['src/layouts/Site.astro']);
+        expect(plan.formsInSharedFiles).toEqual([{ file: 'src/layouts/Site.astro', kind: 'layout', why: 'it has a password field', form: 'a sign-in form', heldIn: 'src/components/LoginBox.tsx' }]);
+
+        // Three files away is not looked at.
+        write(folder, 'src/components/LoginBox.tsx', 'import { Fields } from \'./Fields\';\n\nexport default function LoginBox() {\n    return <form><Fields /></form>;\n}\n');
+        write(folder, 'src/components/Fields.tsx', 'export function Fields() {\n    return <input type="password" name="password" />;\n}\n');
+        const far = planRule('astro', folder, values());
+        expect(far.kind === 'changes' ? far.formsInSharedFiles : 'x').toBeUndefined();
+    });
+
+    it('Next.js: a root layout holds the form of a component it imports, by a relative path or from the project\'s root', () => {
+        const folder = copyOfTestProject('nextjs');
+        const layout = testProjectFile('nextjs', 'app/layout.tsx');
+        write(folder, 'app/layout.tsx', `import { Header } from '@/components/header';\n${layout.replace('{children}', '<Header />\n                {children}')}`);
+        write(folder, 'components/header.tsx', 'import { LoginDialog } from \'./login-dialog\';\n\nexport function Header() {\n    return <header><LoginDialog /></header>;\n}\n');
+        write(folder, 'components/login-dialog.tsx', '\'use client\';\n\nexport function LoginDialog() {\n    return <dialog><input type="password" name="password" /></dialog>;\n}\n');
+        const plan = planRule('nextjs', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.formsInSharedFiles).toEqual([{ file: 'app/layout.tsx', kind: 'layout', why: 'it has a password field', form: 'a sign-in form', heldIn: 'components/login-dialog.tsx' }]);
+        // A package of the same shape of name is not a file of the project, and a component with no form says nothing.
+        write(folder, 'components/login-dialog.tsx', 'import { Dialog } from \'@acme/dialog\';\n\nexport function LoginDialog() {\n    return <Dialog />;\n}\n');
+        const plain = planRule('nextjs', folder, values());
+        expect(plain.kind === 'changes' ? plain.formsInSharedFiles : 'x').toBeUndefined();
+    });
+});
+
+describe('a Next.js app with more than one root layout', () => {
+    const SITE_LAYOUT = 'export default function RootLayout({ children }: { children: React.ReactNode }) {\n    return (\n        <html lang="en">\n            <body>{children}</body>\n        </html>\n    );\n}\n';
+    const PACKAGE_LAYOUT = 'import { AdminRoot } from \'some-admin-package/layouts\';\n\nexport default function AdminLayout({ children }: { children: React.ReactNode }) {\n    return <AdminRoot>{children}</AdminRoot>;\n}\n';
+    const SCREEN = 'export default function Page() {\n    return <h1>Page</h1>;\n}\n';
+
+    function appWithTwoParts(): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', dependencies: { next: '16.0.7', react: '19.2.0', 'react-dom': '19.2.0' } }));
+        write(folder, 'app/(site)/layout.tsx', SITE_LAYOUT);
+        write(folder, 'app/(site)/page.tsx', SCREEN);
+        write(folder, 'app/(site)/pricing/page.tsx', SCREEN);
+        write(folder, 'app/(admin)/layout.tsx', PACKAGE_LAYOUT);
+        write(folder, 'app/(admin)/admin/page.tsx', SCREEN);
+        return folder;
+    }
+
+    it('names no administrator screen that is under the other root layout, and says which part gets the agent', () => {
+        const plan = planRule('nextjs', appWithTwoParts(), values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['app/(site)/layout.tsx', 'app/(site)/ronza-chat.tsx']);
+        expect(plan.sensitiveScreens).toBeUndefined();
+        expect(plan.partsOfTheApp).toEqual({
+            withTheAgent: [{ folder: 'app/(site)', pages: 2 }],
+            withoutIt: [{ folder: 'app/(admin)', pages: 1, rootLayout: 'app/(admin)/layout.tsx' }],
+        });
+    });
+
+    it('still names the sign-in screens that are under the root layout it changes', () => {
+        const folder = appWithTwoParts();
+        write(folder, 'app/(site)/login/page.tsx', SCREEN);
+        write(folder, 'app/(admin)/admin/users/page.tsx', SCREEN);
+        const plan = planRule('nextjs', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.sensitiveScreens).toEqual(['app/(site)/login/page.tsx']);
+        expect(plan.partsOfTheApp?.withoutIt).toEqual([{ folder: 'app/(admin)', pages: 2, rootLayout: 'app/(admin)/layout.tsx' }]);
+    });
+
+    it('says the same of a root layout that was not chosen, and nothing when every part gets the agent', () => {
+        const folder = appWithTwoParts();
+        write(folder, 'app/(admin)/layout.tsx', SITE_LAYOUT.replace('RootLayout', 'AdminLayout'));
+        const one = planRule('nextjs', folder, values(), ['app/(site)/layout.tsx']);
+        if (one.kind !== 'changes') throw new Error(JSON.stringify(one));
+        expect(one.sensitiveScreens).toBeUndefined();
+        expect(one.partsOfTheApp).toEqual({
+            withTheAgent: [{ folder: 'app/(site)', pages: 2 }],
+            withoutIt: [{ folder: 'app/(admin)', pages: 1, rootLayout: 'app/(admin)/layout.tsx' }],
+        });
+        const both = planRule('nextjs', folder, values(), ['app/(admin)/layout.tsx', 'app/(site)/layout.tsx']);
+        if (both.kind !== 'changes') throw new Error(JSON.stringify(both));
+        expect(both.partsOfTheApp).toBeUndefined();
+        expect(both.sensitiveScreens).toEqual(['app/(admin)/admin/page.tsx']);
+        const whole = planRule('nextjs', copyOfTestProject('nextjs'), values());
+        expect(whole.kind === 'changes' ? whole.partsOfTheApp : 'x').toBeUndefined();
+    });
+});
