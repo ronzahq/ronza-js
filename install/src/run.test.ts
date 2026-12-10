@@ -33,6 +33,8 @@ interface RunSetup {
     /** What the person types, one entry a question. */
     answers?: string[];
     git?: GitState;
+    /** What `git diff` says of a file, by its path from the project's folder. A file not named here has no diff to read. */
+    gitDiffs?: Record<string, string>;
     env?: Record<string, string>;
     writeFile?: FileWriter;
     /** What the package manager does when it is run: true for success. */
@@ -101,6 +103,7 @@ async function run(folder: string, args: string[], setup: RunSetup = {}): Promis
             },
         },
         readGitState: () => setup.git ?? { kind: 'clean', root: folder },
+        readGitDiff: (_folder, file) => setup.gitDiffs?.[file] ?? null,
         async openBrowser(address) {
             opened.push(address);
             return true;
@@ -1593,52 +1596,196 @@ describe('what a project that is not edited is told', () => {
 });
 
 describe('a website that changes pages without loading them again', () => {
-    const WARNING = (found: string) => `This website changes pages without loading them again (${found}). Today the agent shows on the first page a visitor opens and is lost when they follow a link, until the page is loaded again.`;
-
-    it('is warned about in the plan, before the yes, and again in the closing lines; the change is made all the same', async () => {
-        const folder = copyOfTestProject('astro');
-        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
-        expect(outcome.exitCode, outcome.output).toBe(0);
-        const warning = WARNING('Astro\'s ClientRouter');
-        expect(outcome.output.split(warning)).toHaveLength(3);
-        const question = outcome.output.indexOf('Make this change?');
-        expect(outcome.output.indexOf(warning)).toBeLessThan(question);
-        expect(outcome.output.slice(0, question)).toContain(`${warning} The change below is still the right one; the agent itself does not handle this kind of navigation yet.`);
-        expect(outcome.output.lastIndexOf(warning)).toBeGreaterThan(outcome.output.indexOf('What is left for you:'));
-        expect(snapshotOfFolder(folder)).toMatchObject(EXPECTED_AFTER.astro);
-    });
-
-    it('with no terminal changes neither the exit code nor what --yes does', async () => {
-        const html = () => {
-            const folder = copyOfTestProject('html');
-            write(folder, 'index.html', testProjectFile('html', 'index.html').replace('</head>', '    <script src="https://unpkg.com/swup@4" defer></script>\n    </head>'));
-            return folder;
-        };
-        const applied = html();
-        const withYes = await run(applied, UNATTENDED, { interactive: false });
-        expect(withYes.exitCode, withYes.output).toBe(0);
-        expect(withYes.output.split(WARNING('swup'))).toHaveLength(3);
-        expect(readFileSync(path.join(applied, 'index.html'), 'utf8')).toContain(TEST_LINE);
-        const withoutYes = await run(html(), [], { interactive: false });
-        expect(withoutYes.exitCode).toBe(1);
-        expect(withoutYes.output.split(WARNING('swup'))).toHaveLength(2);
-        const dryRun = await run(html(), ['--dry-run'], { interactive: false });
-        expect(dryRun.exitCode).toBe(0);
-        expect(dryRun.output).toContain(WARNING('swup'));
-    });
-
-    it('is not said of a project that does not, nor of a React or a Next.js project', async () => {
-        for (const project of ['html', 'express-pug', 'react-vite', 'nextjs']) {
-            const folder = copyOfTestProject(project);
-            if (project === 'react-vite' || project === 'nextjs') {
-                const manifest = JSON.parse(readFileSync(path.join(folder, 'package.json'), 'utf8')) as { dependencies: Record<string, string> };
-                manifest.dependencies.swup = '4.0.0';
-                write(folder, 'package.json', JSON.stringify(manifest, null, 4));
-            }
-            const outcome = await run(folder, UNATTENDED, { interactive: false });
-            expect(outcome.exitCode, outcome.output).toBe(0);
-            expect(outcome.output, project).not.toContain('changes pages without loading them again');
+    it('gets no warning: the agent stays on such a website', async () => {
+        // The astro test project has a layout with Astro's client router; the HTML one is given swup.
+        const astro = await run(copyOfTestProject('astro'), ['--no-wait'], { answers: ['y', ''] });
+        expect(astro.exitCode, astro.output).toBe(0);
+        const html = copyOfTestProject('html');
+        write(html, 'package.json', JSON.stringify({ name: 'site', dependencies: { swup: '4.0.0' } }));
+        write(html, 'index.html', testProjectFile('html', 'index.html').replace('</head>', '    <script src="https://unpkg.com/swup@4" defer></script>\n    </head>'));
+        const withSwup = await run(html, UNATTENDED, { interactive: false });
+        expect(withSwup.exitCode, withSwup.output).toBe(0);
+        for (const outcome of [astro, withSwup]) {
+            expect(outcome.output).not.toContain('changes pages without loading them again');
+            expect(outcome.output).not.toContain('is lost when they follow a link');
         }
+    });
+});
+
+describe('a project that already has the agent, run again', () => {
+    function installed(project: string): string {
+        const folder = copyOfTestProject(project);
+        for (const [file, content] of Object.entries(EXPECTED_AFTER[project])) write(folder, file, content);
+        return folder;
+    }
+
+    it('is not told that nothing was changed before the run is over; the same agent is named, and the end says it', async () => {
+        const outcome = await run(installed('html'), [], { answers: [''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        const lines = outcome.output.split('\n');
+        expect(lines).toContain('The agent is already installed in this project (about.html, index.html, pages/contact.html).');
+        // Between the approval and the wait: which agent it is.
+        const named = lines.indexOf('Same agent as installed: Mug helper. Checking that it loads.');
+        expect(named).toBeGreaterThan(lines.findIndex((line) => line.startsWith('Waiting for you to approve')));
+        expect(named).toBeLessThan(lines.indexOf('Start your website and open a page.'));
+        // Nothing was changed, so the wait has no change to keep.
+        expect(outcome.output).toContain('Waiting up to 10 minutes for the agent to load there. Ctrl+C stops the wait.');
+        expect(outcome.output).not.toContain('keeps the change');
+        // "Nothing was changed." is said once, at the end, after what was seen.
+        expect(outcome.output.split('Nothing was changed.')).toHaveLength(2);
+        expect(outcome.output.indexOf('Nothing was changed.')).toBeGreaterThan(outcome.output.indexOf('Seen on http://localhost:5173. The agent is installed.'));
+    });
+
+    it('is told so at once where the run ends there: with --dry-run and with --no-wait', async () => {
+        for (const flag of ['--dry-run', '--no-wait']) {
+            const outcome = await run(installed('html'), [flag], { interactive: false });
+            expect(outcome.exitCode).toBe(0);
+            expect(outcome.output).toContain('The agent is already installed in this project (about.html, index.html, pages/contact.html). Nothing was changed.');
+            expect(outcome.output).not.toContain('Same agent as installed');
+        }
+        expect(standIn.requests).toEqual([]);
+    });
+
+    it('is never told that nothing was changed when the run goes on to replace the agent', async () => {
+        const folder = copyOfTestProject('html');
+        for (const [file, content] of Object.entries(EXPECTED_AFTER.html)) write(folder, file, content.split(TEST_KEY).join('pk_anotherAgent0000000000000000wXyZ'));
+        const outcome = await run(folder, [], { answers: ['', 'y'] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).toContain('The agent was replaced in 3 files.');
+        expect(outcome.output).not.toContain('Nothing was changed');
+        expect(outcome.output).not.toContain('Same agent as installed');
+        // A replacement is a change: the wait keeps it.
+        expect(outcome.output).toContain('Ctrl+C stops the wait and keeps the change.');
+    });
+
+    it('keeps "and keeps the change" on the wait line after an install', async () => {
+        const outcome = await run(copyOfTestProject('html'), ['--yes'], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).toContain('Waiting up to 10 minutes for the agent to load there. Ctrl+C stops the wait and keeps the change.');
+    });
+
+    it('says that nothing was changed when the sign-in is denied', async () => {
+        standIn.script.tokenAnswers = ['denied'];
+        const outcome = await run(installed('html'), [], { answers: [''] });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output.split('Nothing was changed.')).toHaveLength(2);
+    });
+});
+
+describe('uncommitted changes that are the installer\'s own earlier change', () => {
+    const OWN = 'The uncommitted changes in this project are the installer\'s own earlier change.';
+
+    function installedHtml(): string {
+        const folder = copyOfTestProject('html');
+        for (const [file, content] of Object.entries(EXPECTED_AFTER.html)) write(folder, file, content);
+        return folder;
+    }
+
+    it('are not asked about: one line says what they are, and the run goes on', async () => {
+        const folder = installedHtml();
+        const git: GitState = { kind: 'changes', root: folder, entries: [' M about.html', ' M index.html', ' M pages/contact.html'] };
+        const outcome = await run(folder, [], { git, answers: [''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output.split(OWN)).toHaveLength(2);
+        expect(outcome.questions.join('\n')).not.toContain('Do you want to continue anyway?');
+        expect(outcome.output).not.toContain('This project has uncommitted changes');
+        expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
+    });
+
+    it('do not stop a run with no terminal', async () => {
+        const folder = installedHtml();
+        const git: GitState = { kind: 'changes', root: folder, entries: [' M about.html', 'M  index.html', 'MM pages/contact.html'] };
+        const outcome = await run(folder, [], { git, interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).toContain(OWN);
+        expect(outcome.output).not.toContain('--ignore-git-changes');
+    });
+
+    it('are asked about as before when one more file is changed, or a path cannot be told', async () => {
+        const folder = installedHtml();
+        for (const extra of ['?? notes.txt', ' M styles.css', '?? drafts/', 'R  old.html -> index.html', ' M "pages/caf\\303\\251.html"']) {
+            const git: GitState = { kind: 'changes', root: folder, entries: [' M about.html', ' M index.html', ' M pages/contact.html', extra] };
+            const asked = await run(folder, ['--dry-run'], { git, answers: ['y'] });
+            expect(asked.questions, extra).toEqual(['Do you want to continue anyway? (y/N) ']);
+            expect(asked.output).not.toContain(OWN);
+            const stopped = await run(folder, ['--dry-run'], { git, interactive: false });
+            expect(stopped.exitCode, extra).toBe(1);
+            expect(stopped.output).toContain('--ignore-git-changes');
+        }
+    });
+
+    it('are asked about in a project that does not have the agent yet', async () => {
+        const folder = copyOfTestProject('html');
+        const git: GitState = { kind: 'changes', root: folder, entries: [' M index.html'] };
+        const outcome = await run(folder, ['--dry-run'], { git, answers: ['y'] });
+        expect(outcome.questions).toEqual(['Do you want to continue anyway? (y/N) ']);
+        expect(outcome.output).not.toContain(OWN);
+    });
+
+    it('are told from the paths of a project that sits in a folder of its repository', async () => {
+        const repository = emptyTemporaryFolder();
+        const folder = path.join(repository, 'apps', 'site');
+        cpSync(installedHtml(), folder, { recursive: true });
+        const own: GitState = { kind: 'changes', root: repository, entries: [' M apps/site/index.html', ' M apps/site/about.html'] };
+        expect((await run(folder, ['--no-wait'], { git: own, interactive: false })).output).toContain(OWN);
+    });
+
+    describe('in a project that uses the package', () => {
+        const ADDS_THE_PACKAGE = [
+            'diff --git a/package.json b/package.json',
+            'index 1111111..2222222 100644',
+            '--- a/package.json',
+            '+++ b/package.json',
+            '@@ -12,7 +12,8 @@',
+            '     "dependencies": {',
+            '+        "@ronza.ai/react": "^0.2.0",',
+            '         "react": "18.3.1",',
+            '-        "react-dom": "18.3.1"',
+            '+        "react-dom": "18.3.1",',
+            '+        "@ronza.ai/web": "^0.2.0"',
+            '     },',
+            '',
+        ].join('\n');
+
+        function installedReact(): string {
+            const folder = copyOfTestProject('react-vite');
+            write(folder, 'src/main.tsx', EXPECTED_AFTER['react-vite']['src/main.tsx']);
+            return folder;
+        }
+        function installedNext(): string {
+            const folder = copyOfTestProject('nextjs');
+            for (const [file, content] of Object.entries(EXPECTED_AFTER.nextjs)) write(folder, file, content);
+            return folder;
+        }
+
+        it('count package.json and the lockfile when package.json gained nothing but the package', async () => {
+            const react = installedReact();
+            const git: GitState = { kind: 'changes', root: react, entries: [' M package.json', ' M pnpm-lock.yaml', ' M src/main.tsx'] };
+            const outcome = await run(react, [], { git, gitDiffs: { 'package.json': ADDS_THE_PACKAGE }, interactive: false });
+            expect(outcome.exitCode, outcome.output).toBe(0);
+            expect(outcome.output).toContain(OWN);
+            // The layout that renders the component and the new component file are both the installer's.
+            const next = installedNext();
+            const nextGit: GitState = { kind: 'changes', root: next, entries: [' M app/layout.tsx', '?? app/ronza-chat.tsx', ' M package.json', ' M pnpm-lock.yaml'] };
+            expect((await run(next, ['--no-wait'], { git: nextGit, gitDiffs: { 'package.json': ADDS_THE_PACKAGE }, interactive: false })).output).toContain(OWN);
+        });
+
+        it('do not count package.json when it changed in any other way, or when its diff cannot be read', async () => {
+            const react = installedReact();
+            const git: GitState = { kind: 'changes', root: react, entries: [' M package.json', ' M pnpm-lock.yaml', ' M src/main.tsx'] };
+            const otherDependency = ADDS_THE_PACKAGE.replace('+        "@ronza.ai/web": "^0.2.0"', '+        "left-pad": "1.3.0"');
+            const scriptChanged = `${ADDS_THE_PACKAGE}@@ -5,3 +5,3 @@\n-        "build": "tsc -b && vite build",\n+        "build": "vite build",\n`;
+            const notOnlyThePackage: Array<Record<string, string>> = [{ 'package.json': otherDependency }, { 'package.json': scriptChanged }, {}];
+            for (const gitDiffs of notOnlyThePackage) {
+                const outcome = await run(react, [], { git, gitDiffs, interactive: false });
+                expect(outcome.exitCode).toBe(1);
+                expect(outcome.output).not.toContain(OWN);
+                expect(outcome.output).toContain('--ignore-git-changes');
+            }
+            // A lockfile changed on its own is nobody the installer knows.
+            const lockOnly: GitState = { kind: 'changes', root: react, entries: [' M pnpm-lock.yaml', ' M src/main.tsx'] };
+            expect((await run(react, [], { git: lockOnly, gitDiffs: { 'package.json': ADDS_THE_PACKAGE }, interactive: false })).exitCode).toBe(1);
+        });
     });
 });
 

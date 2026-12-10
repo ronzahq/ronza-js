@@ -1,6 +1,6 @@
 {
     "name": "@ronza.ai/install",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "description": "Add your Ronza agent to a website's code with one command: npx @ronza.ai/install. It finds what the project is built with, shows the change, and applies it after a yes.",
     "keywords": [
         "ronza",

@@ -34,3 +34,12 @@ export function filesGitDoesNotIgnore(folder: string, patterns: readonly string[
     const listed = git(folder, ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', ...patterns]);
     return listed === null ? null : new Set(listed.split('\0').filter((file) => file !== ''));
 }
+
+/**
+ * What changed in one file of the project since the last commit, as `git diff` prints it. Null when the file did
+ * not change, is not known to git, or the folder is not in a repository. Reads only.
+ */
+export function readGitDiff(folder: string, file: string): string | null {
+    const diff = git(folder, ['diff', 'HEAD', '--', file]);
+    return diff === null || diff.trim() === '' ? null : diff;
+}

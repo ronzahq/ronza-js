@@ -84,14 +84,6 @@ loading, as after an install.
 It does not replace anything when the project holds two different keys (remove one by hand first), or when the
 key is not written in the source (it comes from a setting): then it only checks that the agent loads.
 
-### A website that changes pages without loading them again
-
-Some websites fetch the next page and swap it in, without a full load: Astro's `ClientRouter`, swup, Turbo,
-Turbolinks, htmx with `hx-boost`, Barba, pjax. On such a website the agent shows on the first page a visitor opens
-and is lost when they follow a link, until a page is loaded again. The line is still the right change, and the
-installer makes it; it says so, before the yes and again at the end, when it finds one of these in the project.
-A React or a Next.js app is not affected.
-
 ## Options
 
 ```

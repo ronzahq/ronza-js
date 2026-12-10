@@ -1,5 +1,5 @@
 import { HELP_TEXT, parseArguments } from './arguments.ts';
-import { readGitState } from './git.ts';
+import { readGitDiff, readGitState } from './git.ts';
 import { INSTALLER_VERSION, requestOverHttp } from './http.ts';
 import { EXIT_CODE, runInstaller } from './run.ts';
 import { openInBrowser, processTerminal, runInFolder, yarnVersionIn } from './terminal.ts';
@@ -72,6 +72,7 @@ async function main(): Promise<number> {
         http: requestOverHttp,
         clock: { now: () => Date.now(), sleep },
         readGitState,
+        readGitDiff,
         openBrowser: openInBrowser,
         runPackageManager: runInFolder,
         askYarnVersion: yarnVersionIn,

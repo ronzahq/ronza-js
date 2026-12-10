@@ -7,7 +7,7 @@ import type { GitState } from './git.ts';
 import { INSTALLER_VERSION, type HttpClient } from './http.ts';
 import { readAgent, readSightings, startWatch } from './install-api.ts';
 import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer, type Channel } from './install-values.ts';
-import { pageSwappingIn, pageSwappingWarning } from './navigation.ts';
+import { areTheInstallersOwn } from './own-changes.ts';
 import {
     addPackageCommand, findExistingInstall, findPackageManager, foldersUpTo, guideOfRule, installedAgentKeys, LOCKFILE_NAMES, packageCommandText, readProject, recognise,
     RULE_TITLES, yarnMajorVersion,
@@ -40,6 +40,8 @@ export interface RunEnvironment {
     readonly http: HttpClient;
     readonly clock: Clock;
     readonly readGitState: (folder: string) => GitState;
+    /** What changed in one file of the project since the last commit, as git prints it, or null. Reads only. */
+    readonly readGitDiff?: (folder: string, file: string) => string | null;
     /** Resolves with false when no browser could be opened. */
     readonly openBrowser: (address: string) => Promise<boolean>;
     /**
@@ -160,9 +162,15 @@ async function notRecognised(context: Context, headline: string, guide: GuideSlu
 }
 
 /** Step 2. Resolves with false when the run must stop. */
-async function gitAllowsTheRun(context: Context, git: GitState): Promise<boolean> {
+async function gitAllowsTheRun(context: Context, git: GitState, installedIn: readonly string[]): Promise<boolean> {
     const { terminal, options } = context.environment;
     if (options.ignoreGitChanges || git.kind === 'clean') return true;
+    // A project that has the agent, with nothing uncommitted but the files that carry it: an earlier run of the
+    // installer that was not committed yet. There is nothing to ask about.
+    if (git.kind === 'changes' && areTheInstallersOwn(git, context.folder, installedIn, (file) => context.environment.readGitDiff?.(context.folder, file) ?? null)) {
+        context.print('The uncommitted changes in this project are the installer\'s own earlier change.');
+        return true;
+    }
     if (git.kind === 'changes') {
         context.print('This project has uncommitted changes:');
         for (const entry of git.entries.slice(0, MOST_GIT_ENTRIES_SHOWN)) context.print(`  ${shown(entry)}`);
@@ -223,13 +231,8 @@ interface PartOfThePages {
     readonly all: number;
 }
 
-function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>, packageCommand: PackageCommand | null, pageSwapping: string | null): void {
+function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>, packageCommand: PackageCommand | null): void {
     context.print('');
-    if (pageSwapping !== null) {
-        // Said before the change is shown: the change is right, and on this website it is not enough.
-        context.print(pageSwappingWarning(pageSwapping, 'below'));
-        context.print('');
-    }
     context.print('The change (the key is written as pk_… until you sign in):');
     context.print('');
     for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
@@ -297,13 +300,13 @@ async function waitForTheAgent(context: Context, accessToken: string, changeWasM
         context.print(`Stopped. ${changeWasMade ? 'The change is kept' : 'Nothing was changed'}; the installer did not see the agent load. Open a page of your website to check it.`);
     };
     try {
-        return await watchForTheAgent(context, accessToken, part);
+        return await watchForTheAgent(context, accessToken, changeWasMade, part);
     } finally {
         if (!context.interruption.requested) context.interruption.rollback = null;
     }
 }
 
-async function watchForTheAgent(context: Context, accessToken: string, part: PartOfThePages | null): Promise<WaitOutcome> {
+async function watchForTheAgent(context: Context, accessToken: string, changeWasMade: boolean, part: PartOfThePages | null): Promise<WaitOutcome> {
     // With pages left out, a load proves the agent on the pages that were changed, and is not called more than that.
     const installed = part === null ? 'The agent is installed.' : `The agent is installed in ${part.changed} of ${part.all} pages; the others are listed below.`;
     const { http, clock } = context.environment;
@@ -317,7 +320,7 @@ async function watchForTheAgent(context: Context, accessToken: string, part: Par
     const minutes = Math.max(1, Math.round(waitSeconds / 60));
     context.print('');
     context.print('Start your website and open a page.');
-    context.print(`Waiting up to ${minutes} minutes for the agent to load there. Ctrl+C stops the wait and keeps the change.`);
+    context.print(`Waiting up to ${minutes} minutes for the agent to load there. Ctrl+C stops the wait${changeWasMade ? ' and keeps the change' : ''}.`);
 
     function hadLoadedBefore(origin: string): boolean {
         return alreadySeenOn.some((address) => sameAddress(address, origin));
@@ -457,7 +460,7 @@ async function signedIn(context: Context, why: string, work: (accessToken: strin
 
 function whatIsLeft(
     context: Context, changedFiles: readonly string[], rule: RuleName | null, packageCommandNotRun: string | null,
-    plan: Extract<RulePlan, { kind: 'changes' }> | null = null, pageSwapping: string | null = null,
+    plan: Extract<RulePlan, { kind: 'changes' }> | null = null,
 ): void {
     context.print('');
     if (changedFiles.length > 0) {
@@ -467,14 +470,10 @@ function whatIsLeft(
         if (packageCommandNotRun !== null) context.print(`  - Add the package: ${packageCommandNotRun}`);
         context.print('  - Commit the change. The installer never commits, pushes or deploys.');
     } else {
-        context.print('No file was changed.');
+        context.print('Nothing was changed.');
         context.print('What is left for you:');
     }
     context.print(`  - If your visitors sign in on your website: the section "Sign a visitor in" of the guide, ${guideAddress(context, rule === null ? null : guideOfRule(rule))}`);
-    if (pageSwapping !== null) {
-        context.print('');
-        context.print(pageSwappingWarning(pageSwapping, 'that was made'));
-    }
     if (plan === null) return;
     if (plan.separateProjects.length > 0 || plan.notPicked.length > 0) {
         context.print('');
@@ -606,15 +605,20 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     }
 
     // 2. Git.
+    // Where the agent is already, if it is: read before git is asked, because uncommitted changes that are only
+    // those files are the installer's own.
+    const installedIn = findExistingInstall(folder);
     const git = environment.readGitState(folder);
-    if (!(await gitAllowsTheRun(context, git))) return EXIT_CODE.failed;
+    if (!(await gitAllowsTheRun(context, git, installedIn))) return EXIT_CODE.failed;
     const repositoryRoot = git.kind === 'not-a-repository' ? null : git.root;
 
     // 3. What is it built with? Is the agent there already?
-    const installedIn = findExistingInstall(folder);
     if (installedIn.length > 0) {
         const where = installedIn.slice(0, 5).map(shown).join(', ') + (installedIn.length > 5 ? ` and ${installedIn.length - 5} more` : '');
-        print(`The agent is already installed in this project (${where}). Nothing was changed.`);
+        // "Nothing was changed" is said here only when the run ends here. When it goes on, it may still replace the
+        // agent, and what happened is said at its end.
+        const endsHere = !options.wait || options.dryRun;
+        print(`The agent is already installed in this project (${where}).${endsHere ? ' Nothing was changed.' : ''}`);
         if (options.dryRun) print('To put another agent in its place, run the installer without --dry-run and choose that agent.');
         else if (!options.wait) print('To put another agent in its place, run the installer without --no-wait and choose that agent.');
         if (!options.wait || options.dryRun) return EXIT_CODE.done;
@@ -635,6 +639,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
                 return EXIT_CODE.failed;
             }
             if (otherKey !== undefined) return replaceTheAgent(context, accessToken, agent.value, otherKey, installedIn);
+            if (keysInTheProject.length > 0) print(`Same agent as installed: ${printable(agent.value.agent.name)}. Checking that it loads.`);
             if (keysInTheProject.length === 0) {
                 print(`The installer could not read the agent's key in this project's source, so it cannot tell whether it is ${printable(agent.value.agent.name)}, the agent you chose.`);
             }
@@ -681,9 +686,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         packageCommand = addPackageCommand(packageManager.manager, plan.packageName, yarnMajor);
     }
     const commandShown = packageCommand === null ? null : packageCommandText(packageCommand);
-    // A website that swaps its pages loses the agent at the first swap: said now, with the plan, and again at the end.
-    const pageSwapping = pageSwappingIn(rule, reading.project, plan.changes.map((change) => change.path));
-    showChange(context, plan, packageCommand, pageSwapping);
+    showChange(context, plan, packageCommand);
     if (options.dryRun) {
         print('Dry run: nothing was changed.');
         return EXIT_CODE.done;
@@ -827,7 +830,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         if (outcome === 'interrupted') return EXIT_CODE.interrupted;
 
         // 8. What is left. The token is revoked by `signedIn` on the way out.
-        whatIsLeft(context, changedFiles, rule, packageCommandNotRun, finalPlan, pageSwapping);
+        whatIsLeft(context, changedFiles, rule, packageCommandNotRun, finalPlan);
         return outcome === null ? EXIT_CODE.done : exitCodeOfWait(outcome);
     });
 }
