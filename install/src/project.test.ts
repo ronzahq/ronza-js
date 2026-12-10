@@ -172,6 +172,76 @@ describe('what a project is built with', () => {
     });
 });
 
+describe('a website whose pages a server renders from templates', () => {
+    const PAGE = '<!doctype html>\n<html>\n<body>\n</body>\n</html>\n';
+
+    it('is not a folder of plain pages when its .html files are a server\'s templates', () => {
+        const templates = { 'views/layout.html': '<!DOCTYPE html>\n<html>\n<body>\n  <%- body %>\n</body>\n</html>\n', 'views/index.html': '<%- layout("layout") %>\n<h1>Topics</h1>\n', 'public/card.html': PAGE };
+        expect(recognised(projectWith({ 'package.json': manifest({ express: '4.16.0', 'ejs-mate': '2.3.0' }), ...templates }))).toMatchObject({ kind: 'named', phrase: 'an Express app with EJS templates', guide: 'coding-assistant' });
+        expect(recognised(projectWith({ 'package.json': manifest({ express: '4.16.0', consolidate: '1.0.0' }), ...templates }))).toMatchObject({ kind: 'named', phrase: 'a site whose pages are rendered by Express templates', guide: 'coding-assistant' });
+        expect(recognised(projectWith({ 'package.json': manifest({ koa: '2.15.0' }), 'app/templates/home.html': PAGE }))).toMatchObject({ kind: 'named', phrase: 'a site whose pages are rendered by Koa templates' });
+        expect(recognised(projectWith({ 'package.json': manifest({ fastify: '5.0.0' }), 'src/layouts/main.html': PAGE }))).toMatchObject({ kind: 'named', phrase: 'a site whose pages are rendered by Fastify templates' });
+        expect(recognised(projectWith({ 'package.json': manifest({ '@nestjs/core': '10.0.0' }), 'views/index.html': PAGE }))).toMatchObject({ kind: 'named', phrase: 'a site whose pages are rendered by NestJS templates' });
+    });
+
+    it('is still a folder of plain pages when the server only serves them as files', () => {
+        expect(recognised(projectWith({ 'package.json': manifest({ express: '4.19.0' }), 'server.js': 'app.use(express.static("public"));\n', 'public/index.html': PAGE }))).toEqual({ kind: 'rule', rule: 'html' });
+    });
+
+    it('is named by its server and its template engine', () => {
+        const cases: Array<[Record<string, string>, string]> = [
+            [{ express: '4.19.0', ejs: '3.1.0' }, 'an Express app with EJS templates'],
+            [{ express: '4.19.0', hbs: '4.2.0' }, 'an Express app with Handlebars templates'],
+            [{ express: '4.19.0', 'express-handlebars': '7.0.0' }, 'an Express app with Handlebars templates'],
+            [{ express: '4.19.0', nunjucks: '3.2.0' }, 'an Express app with Nunjucks templates'],
+            [{ express: '4.19.0', eta: '3.0.0' }, 'an Express app with Eta templates'],
+            [{ express: '4.19.0', jade: '1.11.0' }, 'an Express app with Jade templates'],
+            [{ koa: '2.15.0', ejs: '3.1.0' }, 'a Koa app with EJS templates'],
+            [{ fastify: '5.0.0', handlebars: '4.7.0' }, 'a Fastify app with Handlebars templates'],
+        ];
+        for (const [dependencies, phrase] of cases) {
+            expect(recognised(projectWith({ 'package.json': manifest(dependencies), 'views/index.ejs': '<h1>Home</h1>\n' })), phrase).toMatchObject({ kind: 'named', phrase, guide: 'coding-assistant' });
+        }
+    });
+
+    it('is named by the engine the app sets, not by another template package it also has', () => {
+        const files = { 'package.json': manifest({ express: '4.19.0', handlebars: '4.7.0', ejs: '3.1.0' }), 'views/index.ejs': '<h1>Home</h1>\n' };
+        expect(recognised(projectWith({ ...files, 'app.js': 'app.set(\'view engine\', \'ejs\');\n' }))).toMatchObject({ kind: 'named', phrase: 'an Express app with EJS templates' });
+        expect(recognised(projectWith({ ...files, 'src/server.js': 'app.set("view engine", "hbs");\n' }))).toMatchObject({ kind: 'named', phrase: 'an Express app with Handlebars templates' });
+    });
+
+    it('with React components inside its Pug pages is an Express and Pug website, not a React app', () => {
+        const pug = { 'app/views/layout-base.pug': 'doctype html\nhtml\n  body\n    block content\n', 'app/views/project.pug': 'extends layout-base\n\nblock content\n  #react-root\n' };
+        const dependencies = { express: '4.22.1', pug: '^3.0.3', react: '^18.3.1', 'react-dom': '^18.3.1' };
+        expect(recognised(projectWith({ 'package.json': manifest(dependencies, { webpack: '^5.106.2' }), ...pug }))).toEqual({ kind: 'rule', rule: 'express-pug' });
+        expect(recognised(projectWith({ 'package.json': manifest({ express: '4.22.1', ejs: '3.1.0', react: '^18.3.1', 'react-dom': '^18.3.1' }), 'views/index.ejs': '<div id="root"></div>\n' }))).toMatchObject({ kind: 'named', phrase: 'an Express app with EJS templates' });
+        // A React app of its own, with a server beside it, is still a React app.
+        expect(recognised(projectWith({ 'package.json': manifest({ ...dependencies, 'react-scripts': '5.0.0' }), ...pug }))).toMatchObject({ kind: 'named', phrase: 'a React app' });
+        expect(recognised(projectWith({ 'package.json': manifest(dependencies), ...pug, 'public/index.html': '<body><div id="root"></div></body>\n' }))).toMatchObject({ kind: 'named', phrase: 'a React app' });
+        const viteApp = { 'package.json': manifest(dependencies, { vite: '6.0.0' }), 'index.html': '<body><script type="module" src="/src/main.jsx"></script></body>\n', 'src/main.jsx': '' };
+        expect(recognised(projectWith(viteApp))).toEqual({ kind: 'rule', rule: 'react-vite' });
+    });
+});
+
+describe('a project that is not a website', () => {
+    const PAGE = '<!doctype html>\n<html>\n<body>\n</body>\n</html>\n';
+
+    it('is named and not edited: an Electron app, a browser extension, a Cordova or a Capacitor app', () => {
+        const electron = { 'package.json': JSON.stringify({ name: 'desk', main: 'main.js', dependencies: { react: '18.0.0' }, devDependencies: { electron: '33.0.0', vite: '6.0.0' } }), 'main.js': 'const { app, BrowserWindow } = require("electron");\n', 'index.html': '<body><script type="module" src="/src/main.jsx"></script></body>\n' };
+        expect(recognised(projectWith(electron))).toMatchObject({ kind: 'named', phrase: 'an Electron app', notAWebsite: true });
+        expect(recognised(projectWith({ 'package.json': manifest({}, { electron: '33.0.0' }), 'index.html': PAGE }))).toMatchObject({ kind: 'named', phrase: 'an Electron app' });
+        expect(recognised(projectWith({ 'manifest.json': '{ "manifest_version": 3, "name": "Helper", "action": { "default_popup": "popup.html" } }', 'popup.html': PAGE }))).toMatchObject({ kind: 'named', phrase: 'a browser extension', notAWebsite: true });
+        expect(recognised(projectWith({ 'package.json': manifest({ '@capacitor/core': '6.0.0' }), 'www/index.html': PAGE }))).toMatchObject({ kind: 'named', phrase: 'a Capacitor app', notAWebsite: true });
+        expect(recognised(projectWith({ 'config.xml': '<?xml version="1.0"?>\n<widget id="com.example.app" version="1.0.0" xmlns="http://www.w3.org/ns/widgets">\n</widget>\n', 'www/index.html': PAGE }))).toMatchObject({ kind: 'named', phrase: 'a Cordova app', notAWebsite: true });
+    });
+
+    it('is not taken for one by a web manifest, or by a web server that has electron among its tools', () => {
+        expect(recognised(projectWith({ 'manifest.json': '{ "name": "Shop", "start_url": "/", "display": "standalone" }', 'index.html': PAGE }))).toEqual({ kind: 'rule', rule: 'html' });
+        const server = { 'package.json': JSON.stringify({ name: 'site', main: 'server.js', dependencies: { express: '4.19.0', pug: '3.0.0' }, devDependencies: { electron: '33.0.0' } }), 'server.js': 'const app = require("express")();\napp.listen(3000);\n', 'views/layout.pug': 'html\n  body\n' };
+        expect(recognised(projectWith(server))).toEqual({ kind: 'rule', rule: 'express-pug' });
+    });
+});
+
 describe('an agent that is already installed', () => {
     it('is not found in the five test projects', () => {
         for (const name of ['html', 'react-vite', 'nextjs', 'astro', 'express-pug']) expect(findExistingInstall(copyOfTestProject(name))).toEqual([]);

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { isDeveloperMachineAddress, sameAddress } from './addresses.ts';
 import { applyChanges, snapshotFiles, type FileSnapshot, type FileWriter } from './apply.ts';
+import { findContentSecurityPolicy, type PolicyFound } from './csp.ts';
 import type { RunOptions } from './arguments.ts';
 import { unifiedDiff } from './diff.ts';
 import type { GitState } from './git.ts';
@@ -104,6 +105,10 @@ interface Context extends Settings {
     readonly environment: RunEnvironment;
     readonly folder: string;
     readonly interruption: Interruption;
+    /** A Content Security Policy found in the project that does not allow the agent yet, or null. */
+    readonly policy: PolicyFound | null;
+    /** Whether a list was printed cut short ("and 12 more") since the last time `--list-pages` was mentioned. */
+    readonly lists: { cut: boolean };
     print(text?: string): void;
 }
 
@@ -203,25 +208,89 @@ async function askWhich(context: Context, candidates: readonly string[]): Promis
 /** The most files a list names one by one; the rest are counted. */
 const MOST_FILES_NAMED = 30;
 
+/** The end of a list that is cut short. Remembered, so that the plan can say once how to get every list whole. */
+function printAndMore(context: Context, count: number, indent: string = '  '): void {
+    context.print(`${indent}and ${count} more`);
+    context.lists.cut = true;
+}
+
+/** One line, after the lists, when any of them was cut: how to see all of it. */
+function printHowToListEveryPage(context: Context): void {
+    if (!context.lists.cut) return;
+    context.lists.cut = false;
+    context.print('Run again with --list-pages to print every page.');
+    context.print('');
+}
+
 function printNamed(context: Context, files: ReadonlyArray<{ readonly path: string; readonly why: string }>): void {
     for (const file of files.slice(0, MOST_FILES_NAMED)) context.print(`  ${shown(file.path)} (${shown(file.why)})`);
-    if (files.length > MOST_FILES_NAMED) context.print(`  and ${files.length - MOST_FILES_NAMED} more`);
+    if (files.length > MOST_FILES_NAMED) printAndMore(context, files.length - MOST_FILES_NAMED);
 }
 
 /** The folders below that are projects of another kind: named once each, with where to run the installer for them. */
-function printSeparateProjects(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>): void {
+function printSeparateProjects(context: Context, plan: ChangesPlan): void {
     if (plan.separateProjects.length === 0) return;
     context.print('Separate projects, not changed:');
     for (const project of plan.separateProjects.slice(0, MOST_FILES_NAMED)) context.print(`  ${shown(project.folder)}: ${shown(project.what)}; run the installer in that folder.`);
-    if (plan.separateProjects.length > MOST_FILES_NAMED) context.print(`  and ${plan.separateProjects.length - MOST_FILES_NAMED} more`);
+    if (plan.separateProjects.length > MOST_FILES_NAMED) printAndMore(context, plan.separateProjects.length - MOST_FILES_NAMED);
     context.print('');
 }
 
 /** The files the rule leaves alone by design (an email, a layout nothing extends): named, and not as something to fix. */
-function printLeftAlone(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>): void {
+function printLeftAlone(context: Context, plan: ChangesPlan): void {
     if (plan.notPicked.length === 0) return;
     context.print('Left alone:');
     printNamed(context, plan.notPicked);
+    context.print('');
+}
+
+/** A group of pages by their names alone: the first five, and the count of the rest. */
+function printPagesOfAGroup(context: Context, pages: readonly string[], indent: string = '  '): void {
+    for (const page of pages.slice(0, PAGES_NAMED_OF_A_GROUP)) context.print(`${indent}${shown(page)}`);
+    if (pages.length > PAGES_NAMED_OF_A_GROUP) printAndMore(context, pages.length - PAGES_NAMED_OF_A_GROUP, indent);
+}
+
+/**
+ * Sign-in, payment and administrator pages: left out of the plan, and named under a heading of their own that says
+ * why and what to do about it.
+ */
+function printSensitivePages(context: Context, plan: ChangesPlan): void {
+    const pages = plan.sensitivePages ?? [];
+    if (pages.length === 0) return;
+    context.print(`Left alone: sign-in, payment and administrator pages (${pages.length}). A chat agent's script should not run on pages that show passwords, payment details or other people's data. Add the line to one of them by hand if you want the agent there.`);
+    printPagesOfAGroup(context, pages);
+    context.print('');
+}
+
+/** Pages a program wrote: one group for each generator, with where the line belongs instead. */
+function printGeneratedPages(context: Context, plan: ChangesPlan): void {
+    for (const group of plan.generatedPages ?? []) {
+        context.print(`Not changed: ${group.pages.length} page${group.pages.length === 1 ? '' : 's'} written by ${shown(group.generator)}. Change the generator's template instead.`);
+        printPagesOfAGroup(context, group.pages);
+        context.print('');
+    }
+}
+
+/** A file in the plan that a few sign-in or payment pages share with the rest: the line reaches them, and that is said. */
+function printSharedWithSensitive(context: Context, plan: ChangesPlan, file: string): void {
+    const shared = (plan.sharedWithSensitive ?? []).find((entry) => entry.file === file);
+    if (!shared) return;
+    const one = shared.sensitive.length === 1;
+    const names = shared.sensitive.slice(0, PAGES_NAMED_OF_A_GROUP).map(shown).join(', ') + (shared.sensitive.length > PAGES_NAMED_OF_A_GROUP ? ` and ${shared.sensitive.length - PAGES_NAMED_OF_A_GROUP} more` : '');
+    const which = file === plan.sharedPlace?.file ? 'include it' : `use ${shown(file)}`;
+    context.print(`${shared.sensitive.length} of the ${shared.of} pages that ${which} ${one ? 'is a sign-in or payment page' : 'are sign-in or payment pages'}: ${names}. The line will be on ${one ? 'that page' : 'those pages'} too, because ${one ? 'it shares' : 'they share'} this file. To keep it off ${one ? 'that page' : 'them'}, add the line page by page instead.`);
+}
+
+/** How many screens of an app are named in the sentence about them. */
+const SCREENS_NAMED = 3;
+
+/** The rules that render the agent once for a whole app cannot leave a screen out: the plan says which screens that reaches, and what to do. */
+function printSensitiveScreens(context: Context, plan: ChangesPlan): void {
+    const screens = plan.sensitiveScreens ?? [];
+    if (screens.length === 0) return;
+    const names = screens.slice(0, SCREENS_NAMED).map(shown).join(', ') + (screens.length > SCREENS_NAMED ? ` and ${screens.length - SCREENS_NAMED} more` : '');
+    if (screens.length > SCREENS_NAMED) context.lists.cut = true;
+    context.print(`This app also has sign-in, payment or administrator screens (${names}). The agent is rendered once for the whole app, so it will be on them too. To keep its launcher off a screen, call Ronza('hide') there, or render the agent only in the public part of the app.`);
     context.print('');
 }
 
@@ -231,14 +300,90 @@ interface PartOfThePages {
     readonly all: number;
 }
 
-function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' }>, packageCommand: PackageCommand | null): void {
+/** A change of more files than this is a very large one: it is not shown whole, and it has a question of its own. */
+const MOST_FILES_IN_AN_ORDINARY_CHANGE = 20;
+/** How many diffs of a very large change are shown, and how many file names the end of a run prints. */
+const DIFFS_SHOWN_OF_A_LARGE_CHANGE = 3;
+const MOST_FILE_NAMES_AT_THE_END = 10;
+/** How many pages of a group are named before the rest are counted. */
+const PAGES_NAMED_OF_A_GROUP = 5;
+
+type ChangesPlan = Extract<RulePlan, { kind: 'changes' }>;
+
+function isAVeryLargeChange(plan: ChangesPlan): boolean {
+    return plan.changes.length > MOST_FILES_IN_AN_ORDINARY_CHANGE;
+}
+
+/** The warning about a Content Security Policy: the agent is two addresses that the policy has to allow. */
+function printPolicyWarning(context: Context, policy: PolicyFound | null): void {
+    if (policy === null) return;
+    // A policy set on one route of a server holds for that route's pages, and is said so.
+    const where = policy.somePages ? ' on some pages' : '';
+    const blocked = policy.somePages ? 'The agent is blocked on those pages' : 'The agent is blocked';
+    context.print(`This website sends a Content Security Policy${where} (${shown(policy.file)}, line ${policy.line}). ${blocked} until that policy allows two addresses: https://cdn.ronza.ai under script-src, and https://widget.ronza.ai under frame-src. The installer does not change the policy; add them there.`);
     context.print('');
+}
+
+/** The pages one shared place does not reach, in groups: the first five names of each, and the count of the rest. */
+function printOtherPlaces(context: Context, plan: ChangesPlan): void {
+    for (const place of plan.otherPlaces ?? []) {
+        const pages = `${place.pages.length} page${place.pages.length === 1 ? '' : 's'}`;
+        const verb = place.pages.length === 1 ? 'includes' : 'include';
+        context.print(place.partial === null
+            ? `  ${pages} ${verb} no shared partial, and ${place.pages.length === 1 ? 'is' : 'are'} left for you to decide:`
+            : `  ${pages} ${verb} ${shown(place.partial)}:`);
+        printPagesOfAGroup(context, place.pages, '    ');
+    }
+}
+
+/** What one shared place covers, in words, and what it does not. Said before anything is asked. */
+function printSharedPlace(context: Context, plan: ChangesPlan): void {
+    if (!plan.sharedPlace) return;
+    const { file, pages, of } = plan.sharedPlace;
+    context.print(`The line goes into ${shown(file)}, which ${pages} of your ${of} pages include.`);
+    printSharedWithSensitive(context, plan, file);
+    if ((plan.otherPlaces ?? []).length > 0) {
+        context.print('Not covered by it:');
+        printOtherPlaces(context, plan);
+    }
+    context.print('');
+}
+
+function showChange(context: Context, plan: ChangesPlan, packageCommand: PackageCommand | null): void {
+    // What one shared place covers was said just before, and ended with an empty line of its own.
+    if (!plan.sharedPlace) context.print('');
+    printPolicyWarning(context, context.policy);
     context.print('The change (the key is written as pk_… until you sign in):');
     context.print('');
-    for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
+    if (isAVeryLargeChange(plan)) {
+        // A very large change is not printed whole: nobody reads a diff of hundreds of files, and one line in each
+        // of them is the same line.
+        for (const change of plan.changes.slice(0, DIFFS_SHOWN_OF_A_LARGE_CHANGE)) context.print(unifiedDiff(change.path, change.before, change.after));
+        context.print(`…and ${plan.changes.length - DIFFS_SHOWN_OF_A_LARGE_CHANGE} more files, each with the same one line.`);
+        context.lists.cut = true;
+        context.print('');
+        context.print(`Changing ${plan.changes.length} files usually means that the pages share no layout. One shared place for the line is better: a layout that the pages extend, or a file that every page includes.`);
+        if (plan.sharedPlaceRefused) context.print(shown(plan.sharedPlaceRefused));
+        if (plan.bestSharedPlace) context.print(`The nearest to one here is ${shown(plan.bestSharedPlace.file)}, which ${plan.bestSharedPlace.pages} of your ${plan.bestSharedPlace.of} pages include.`);
+        context.print(`A coding assistant can make that one place for you: ${guideAddress(context, 'coding-assistant')}`);
+        context.print('');
+    } else {
+        for (const change of plan.changes) context.print(unifiedDiff(change.path, change.before, change.after));
+        if (plan.sharedPlaceRefused) {
+            context.print(shown(plan.sharedPlaceRefused));
+            context.print('');
+        }
+    }
+    // A file that a few sign-in or payment pages share with the rest: said for each one that is changed.
+    const sharedFiles = (plan.sharedWithSensitive ?? []).filter((entry) => entry.file !== plan.sharedPlace?.file);
+    for (const entry of sharedFiles) printSharedWithSensitive(context, plan, entry.file);
+    if (sharedFiles.length > 0) context.print('');
+    printSensitiveScreens(context, plan);
     // Never passed over in silence: a page that does not get the agent is named here, before the yes.
     printSeparateProjects(context, plan);
     printLeftAlone(context, plan);
+    printSensitivePages(context, plan);
+    printGeneratedPages(context, plan);
     if (plan.leftOut.length > 0) {
         context.print('Not changed, because the installer cannot add the line to them safely:');
         printNamed(context, plan.leftOut);
@@ -255,6 +400,34 @@ function showChange(context: Context, plan: Extract<RulePlan, { kind: 'changes' 
         context.print(`  ${packageCommandText(packageCommand)}`);
         context.print('');
     }
+    printHowToListEveryPage(context);
+}
+
+/** `--list-pages`: every list of the plan, whole, by the names of the files. No diff, no question, no change. */
+function listEveryPage(context: Context, plan: ChangesPlan): void {
+    const print = context.print;
+    function list(heading: string, lines: readonly string[]): void {
+        if (lines.length === 0) return;
+        print(`${heading} (${lines.length}):`);
+        for (const line of lines) print(`  ${shown(line)}`);
+        print('');
+    }
+    print('');
+    if (plan.sharedPlace) {
+        print(`The line goes into ${shown(plan.sharedPlace.file)}, which ${plan.sharedPlace.pages} of your ${plan.sharedPlace.of} pages include.`);
+        print('');
+    }
+    list('Would be changed', plan.changes.map((change) => change.path));
+    for (const place of plan.otherPlaces ?? []) {
+        list(place.partial === null ? 'Not covered, pages that include no shared partial' : `Not covered, pages that include ${place.partial}`, place.pages);
+    }
+    list('Sign-in, payment or administrator screens, which get the agent too', plan.sensitiveScreens ?? []);
+    list('Left alone', plan.notPicked.map((file) => `${file.path} (${file.why})`));
+    list('Left alone, sign-in, payment and administrator pages', plan.sensitivePages ?? []);
+    for (const group of plan.generatedPages ?? []) list(`Not changed, written by ${group.generator}`, group.pages);
+    list('Not changed, because the installer cannot add the line to them safely', plan.leftOut.map((file) => `${file.path} (${file.why})`));
+    list('Separate projects, not changed', plan.separateProjects.map((project) => `${project.folder}: ${project.what}`));
+    print('Nothing was changed.');
 }
 
 /**
@@ -319,6 +492,7 @@ async function watchForTheAgent(context: Context, accessToken: string, changeWas
     const waitSeconds = Math.min(watch.value.watchSeconds, LONGEST_WAIT_SECONDS);
     const minutes = Math.max(1, Math.round(waitSeconds / 60));
     context.print('');
+    if (context.policy !== null) context.print('If the agent does not appear, check the browser\'s console for a Content Security Policy message.');
     context.print('Start your website and open a page.');
     context.print(`Waiting up to ${minutes} minutes for the agent to load there. Ctrl+C stops the wait${changeWasMade ? ' and keeps the change' : ''}.`);
 
@@ -460,10 +634,16 @@ async function signedIn(context: Context, why: string, work: (accessToken: strin
 
 function whatIsLeft(
     context: Context, changedFiles: readonly string[], rule: RuleName | null, packageCommandNotRun: string | null,
-    plan: Extract<RulePlan, { kind: 'changes' }> | null = null,
+    plan: ChangesPlan | null = null,
 ): void {
     context.print('');
-    if (changedFiles.length > 0) {
+    if (changedFiles.length > MOST_FILE_NAMES_AT_THE_END) {
+        // Never an endless list at the end of a run: git has it whole.
+        context.print(`${changedFiles.length} files changed; the first ${MOST_FILE_NAMES_AT_THE_END}: ${changedFiles.slice(0, MOST_FILE_NAMES_AT_THE_END).map(shown).join(', ')}; \`git status\` shows them all.`);
+        context.print('What is left for you:');
+        if (packageCommandNotRun !== null) context.print(`  - Add the package: ${packageCommandNotRun}`);
+        context.print('  - Commit the change. The installer never commits, pushes or deploys.');
+    } else if (changedFiles.length > 0) {
         context.print('Files changed:');
         for (const file of changedFiles) context.print(`  ${shown(file)}`);
         context.print('What is left for you:');
@@ -474,17 +654,33 @@ function whatIsLeft(
         context.print('What is left for you:');
     }
     context.print(`  - If your visitors sign in on your website: the section "Sign a visitor in" of the guide, ${guideAddress(context, rule === null ? null : guideOfRule(rule))}`);
+    if (context.policy !== null) {
+        context.print('');
+        printPolicyWarning(context, context.policy);
+    }
     if (plan === null) return;
-    if (plan.separateProjects.length > 0 || plan.notPicked.length > 0) {
+    if (plan.sharedPlace && (plan.otherPlaces ?? []).length > 0) {
+        context.print('');
+        context.print(`Not covered by ${shown(plan.sharedPlace.file)}:`);
+        printOtherPlaces(context, plan);
+    }
+    const groups = plan.separateProjects.length + plan.notPicked.length + (plan.sensitivePages ?? []).length + (plan.generatedPages ?? []).length;
+    if (groups > 0) {
         context.print('');
         printSeparateProjects(context, plan);
         printLeftAlone(context, plan);
+        printSensitivePages(context, plan);
+        printGeneratedPages(context, plan);
     }
     if (plan.leftOut.length > 0) {
         // The last thing a person reads: the pages that still have no agent.
-        if (plan.separateProjects.length === 0 && plan.notPicked.length === 0) context.print('');
+        if (groups === 0) context.print('');
         context.print('Not changed, add the line by hand:');
         printNamed(context, plan.leftOut);
+    }
+    if (context.lists.cut) {
+        context.print('');
+        printHowToListEveryPage(context);
     }
 }
 
@@ -593,7 +789,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     const folder = path.resolve(environment.currentFolder, options.dir ?? '.');
     // The real API unless the person named another: only then may the server's answers name other hosts.
     const pinned = (environment.env.RONZA_API_URL ?? '').trim() === '';
-    const context: Context = { environment, folder, apiUrl, siteUrl, pinned, interruption: { requested: false, rollback: null, done: null }, print };
+    const context: Context = { environment, folder, apiUrl, siteUrl, pinned, interruption: { requested: false, rollback: null, done: null }, policy: findContentSecurityPolicy(folder), lists: { cut: false }, print };
 
     // 1. Look at the project.
     print(`Ronza installer ${INSTALLER_VERSION}`);
@@ -609,7 +805,8 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     // those files are the installer's own.
     const installedIn = findExistingInstall(folder);
     const git = environment.readGitState(folder);
-    if (!(await gitAllowsTheRun(context, git, installedIn))) return EXIT_CODE.failed;
+    // `--list-pages` only reads: there is no change of its own for git to keep apart.
+    if (!options.listPages && !(await gitAllowsTheRun(context, git, installedIn))) return EXIT_CODE.failed;
     const repositoryRoot = git.kind === 'not-a-repository' ? null : git.root;
 
     // 3. What is it built with? Is the agent there already?
@@ -651,6 +848,12 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     }
 
     const recognition = options.framework !== null ? { kind: 'rule' as const, rule: options.framework } : recognise(reading.project);
+    if (recognition.kind === 'named' && recognition.notAWebsite) {
+        // Not a website at all: there is no guide to send it to, and nothing is asked of anyone.
+        print(`This looks like ${recognition.phrase}, not a website. The installer adds the agent to a website's pages, and does not edit this project.`);
+        print('Nothing was changed. If the website is in another folder, run the installer there (--dir <folder>).');
+        return EXIT_CODE.notRecognised;
+    }
     if (recognition.kind === 'named') {
         return notRecognised(context, `This looks like ${recognition.phrase}. This version of the installer does not edit projects of that kind.`, recognition.guide);
     }
@@ -662,7 +865,8 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
 
     const previewValues = PREVIEW_VALUES[options.channel ?? 'bubble'];
     let chosen: string[] | undefined;
-    let plan = planRule(rule, folder, previewValues);
+    const planOptions = { includeSensitivePages: options.includeSensitivePages };
+    let plan = planRule(rule, folder, previewValues, undefined, planOptions);
     if (plan.kind === 'choose') {
         print(plan.what);
         plan.candidates.forEach((candidate, index) => print(`  ${index + 1}. ${shown(candidate)}`));
@@ -671,11 +875,51 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
             return EXIT_CODE.failed;
         }
         chosen = await askWhich(context, plan.candidates);
-        plan = planRule(rule, folder, previewValues, chosen);
+        plan = planRule(rule, folder, previewValues, chosen, planOptions);
     }
     if (plan.kind !== 'changes') {
         const why = plan.kind === 'does-not-apply' ? plan.why : plan.what;
         return notRecognised(context, `This looks like ${RULE_TITLES[rule]}, but the installer found no exact place for the change. ${shown(why)}`, guideOfRule(rule) ?? 'coding-assistant');
+    }
+    if (options.listPages) {
+        listEveryPage(context, plan);
+        return EXIT_CODE.done;
+    }
+    if (plan.websiteMayBe) {
+        // A few templates beside a whole project of another kind: the website may well be that project. Said
+        // first, and asked before anything else; --yes does not answer it, because it is not the change that is in doubt.
+        const { folder: otherFolder, what, templates } = plan.websiteMayBe;
+        print('');
+        printSeparateProjects(context, plan);
+        print(`This project has ${templates} Pug template${templates === 1 ? '' : 's'}, and ${shown(otherFolder)} is ${shown(what)}. The website may be that project and not these templates.`);
+        if (!options.dryRun) {
+            if (!terminal.interactive) {
+                print(`Nothing was changed, because there is no terminal to ask in. Run the installer in ${shown(otherFolder)}, or run it here in a terminal.`);
+                return EXIT_CODE.failed;
+            }
+            if (!isYes(await terminal.ask('Add the agent to the Pug templates here anyway? (y/N) '))) {
+                print(`Nothing was changed. To add the agent to the other project, run the installer in ${shown(otherFolder)}.`);
+                return EXIT_CODE.failed;
+            }
+        }
+    }
+    if (plan.sharedPlace) {
+        // One place carries most of the website. What it covers and what it does not is said first; then, with a
+        // person to ask, one question for each other shared place. The answer is no unless it is a yes, and --yes
+        // does not give it: it answers for the change that was shown, not for more.
+        print('');
+        printSharedPlace(context, plan);
+        if (terminal.interactive && !options.dryRun) {
+            const accepted: string[] = [];
+            for (const place of plan.otherPlaces ?? []) {
+                if (place.partial === null || !place.canAdd) continue;
+                const those = place.pages.length === 1 ? 'that 1 page' : `those ${place.pages.length} pages`;
+                if (isYes(await terminal.ask(`Add it to ${shown(place.partial)} as well, for ${those}? (y/N) `))) accepted.push(place.partial);
+            }
+            chosen = accepted;
+            const withThem = planRule(rule, folder, previewValues, chosen, planOptions);
+            if (withThem.kind === 'changes') plan = withThem;
+        }
     }
 
     // 4. Show the change and ask.
@@ -691,8 +935,18 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         print('Dry run: nothing was changed.');
         return EXIT_CODE.done;
     }
-    if (!options.yes) {
-        const pagesInAll = plan.changes.length + plan.leftOut.length;
+    const pagesInAll = plan.changes.length + plan.leftOut.length;
+    if (isAVeryLargeChange(plan) && !options.allowManyFiles) {
+        // A very large change has a question of its own, and --yes is not its answer.
+        if (!terminal.interactive) {
+            print(`Nothing was changed. A change of ${plan.changes.length} files is made with no terminal only when --allow-many-files is given${options.yes ? '' : ', with --yes'}.`);
+            return EXIT_CODE.failed;
+        }
+        if (!isYes(await terminal.ask(`Change all ${plan.changes.length} files? (y/N) `))) {
+            print('Nothing was changed.');
+            return EXIT_CODE.failed;
+        }
+    } else if (!options.yes) {
         if (!terminal.interactive) {
             print(plan.leftOut.length > 0
                 ? `Nothing was changed. To add the agent to these ${plan.changes.length} of ${pagesInAll} pages anyway, run the command again with --yes.`
@@ -730,7 +984,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         if (channel !== previewValues.channel) {
             print(`${channel === 'center' ? 'Center stage' : 'The chat bubble'} it is: the line ${channel === 'center' ? 'ends in /center.js' : 'has no /center in it'}${plan.packageName === null ? '' : `, and the component ${channel === 'center' ? 'gets channel="center"' : 'gets no channel'}`}.`);
         }
-        const finalPlan = planRule(rule, folder, values.values, chosen);
+        const finalPlan = planRule(rule, folder, values.values, chosen, planOptions);
         if (finalPlan.kind !== 'changes') {
             print('The project changed while the installer was running. Nothing was changed. Run the command again.');
             return EXIT_CODE.failed;
@@ -822,7 +1076,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         // The change is made. From here a signal ends the run and keeps it.
         interruption.rollback = null;
         const changedFiles = finalPlan.changes.map((written: FileChange) => written.path);
-        print(`The agent is in ${changedFiles.map(shown).join(', ')}.`);
+        print(changedFiles.length > MOST_FILE_NAMES_AT_THE_END ? `The agent is in ${changedFiles.length} files.` : `The agent is in ${changedFiles.map(shown).join(', ')}.`);
 
         // 7. Wait and confirm.
         const part: PartOfThePages | null = finalPlan.leftOut.length > 0 ? { changed: finalPlan.changes.length, all: finalPlan.changes.length + finalPlan.leftOut.length } : null;

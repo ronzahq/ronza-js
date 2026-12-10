@@ -4,7 +4,10 @@ import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { installValuesFromAgent, PREVIEW_VALUES, type AgentAnswer } from './install-values.ts';
 import { planRule, type FileChange, type RulePlan } from './rules.ts';
-import { copyOfFixtureFolder, copyOfTestProject, emptyTemporaryFolder, fixture, removeTemporaryFolders, snapshotOfFolder, testProjectFile, TEST_CENTER_LINE, TEST_KEY, TEST_LINE } from './test-support.ts';
+import {
+    copyOfFixtureFolder, copyOfTestProject, emptyTemporaryFolder, fixture, LARGE_PUG_PROJECT, pugPage, removeTemporaryFolders, snapshotOfFolder, testProjectFile, TEST_CENTER_LINE, TEST_KEY,
+    TEST_LINE, writeLargePugProject,
+} from './test-support.ts';
 
 afterAll(removeTemporaryFolders);
 
@@ -673,18 +676,18 @@ describe('Express and Pug', () => {
     it('asks which one when two layouts are extended, and edits the ones that were chosen', () => {
         const folder = emptyTemporaryFolder();
         write(folder, 'views/layouts/shop.pug', fixture('pug/layout-shop.pug'));
-        write(folder, 'views/layouts/admin.pug', fixture('pug/layout-admin.pug'));
+        write(folder, 'views/layouts/blog.pug', fixture('pug/layout-admin.pug'));
         write(folder, 'views/index.pug', 'extends layouts/shop\n\nblock content\n  h1 Shop\n');
-        write(folder, 'views/admin/index.pug', 'extends ../layouts/admin.pug\n\nblock content\n  h1 Admin\n');
+        write(folder, 'views/blog/index.pug', 'extends ../layouts/blog.pug\n\nblock content\n  h1 Admin\n');
         expect(planRule('express-pug', folder, values())).toEqual({
             kind: 'choose',
             what: 'More than one Pug layout has a body tag.',
-            candidates: ['views/layouts/admin.pug', 'views/layouts/shop.pug'],
+            candidates: ['views/layouts/blog.pug', 'views/layouts/shop.pug'],
         });
         const one = changesOf(planRule('express-pug', folder, values(), ['views/layouts/shop.pug']));
         expect(one).toEqual([{ path: 'views/layouts/shop.pug', before: fixture('pug/layout-shop.pug'), after: `${fixture('pug/layout-shop.pug')}    ${PUG_LINE}\n` }]);
-        const both = changesOf(planRule('express-pug', folder, values(), ['views/layouts/admin.pug', 'views/layouts/shop.pug']));
-        expect(both.map((change) => change.path)).toEqual(['views/layouts/admin.pug', 'views/layouts/shop.pug']);
+        const both = changesOf(planRule('express-pug', folder, values(), ['views/layouts/blog.pug', 'views/layouts/shop.pug']));
+        expect(both.map((change) => change.path)).toEqual(['views/layouts/blog.pug', 'views/layouts/shop.pug']);
         expect(both[0].after).toBe(`${fixture('pug/layout-admin.pug')}    ${PUG_LINE}\n`);
     });
 
@@ -692,5 +695,263 @@ describe('Express and Pug', () => {
         const folder = emptyTemporaryFolder();
         write(folder, 'views/index.pug', 'h1 Hello\n');
         expect(planRule('express-pug', folder, values())).toMatchObject({ kind: 'does-not-apply' });
+    });
+});
+
+describe('Express and Pug, a large website whose pages share a partial and no layout', () => {
+    const PUG_LINE = `script(async src="https://cdn.ronza.ai/w/${TEST_KEY}.js")`;
+
+    it('puts the line once, at the end of the partial that most pages include, and says what that covers and what it does not', () => {
+        const folder = emptyTemporaryFolder();
+        writeLargePugProject(folder);
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes).toEqual([{
+            path: LARGE_PUG_PROJECT.mainPartial,
+            before: 'script(src="/js/vendor.js")\nscript(src="/js/site.js")\n',
+            after: `script(src="/js/vendor.js")\nscript(src="/js/site.js")\n${PUG_LINE}\n`,
+        }]);
+        expect(plan.sharedPlace).toEqual({ file: LARGE_PUG_PROJECT.mainPartial, pages: LARGE_PUG_PROJECT.withTheMainPartial, of: LARGE_PUG_PROJECT.pages });
+        expect(plan.leftOut).toEqual([]);
+        // The other groups: the pages of the one other partial that may be offered, and the pages left to the person.
+        // The partials of the signed-in app and of the administrator's screens are not offered at all.
+        expect(plan.otherPlaces?.map((place) => [place.partial, place.pages.length, place.canAdd])).toEqual([[LARGE_PUG_PROJECT.landingPartial, 3, true], [null, 6, false]]);
+        expect(plan.otherPlaces?.[1].pages).toEqual(['views/404.pug', 'views/app/screen-1.pug', 'views/app/screen-2.pug', 'views/app/screen-3.pug', 'views/app/screen-4.pug', 'views/app/screen-5.pug']);
+        // Sign-in and administrator pages are left alone, under a heading of their own.
+        expect(plan.sensitivePages).toEqual(['views/admin/admin-1.pug', 'views/admin/admin-2.pug', 'views/frontend/login.pug', 'views/frontend/reset.pug']);
+        // The sign-up page includes the main partial, so the line reaches it: that is said, not hidden.
+        expect(plan.sharedWithSensitive).toEqual([{ file: LARGE_PUG_PROJECT.mainPartial, sensitive: ['views/frontend/signup.pug'], of: LARGE_PUG_PROJECT.withTheMainPartial }]);
+        // An email and a page shown inside a frame are left alone, and named.
+        expect(plan.notPicked).toEqual([
+            { path: 'views/emails/welcome.pug', why: 'it is an email, not a page of the website' },
+            { path: 'views/frontend/widget_iframe.pug', why: 'it is shown inside another page' },
+        ]);
+    });
+
+    it('adds the line to another shared partial as well when that is chosen, and never to a partial of sign-in or administrator pages', () => {
+        const folder = emptyTemporaryFolder();
+        writeLargePugProject(folder);
+        const plan = planRule('express-pug', folder, values(), [LARGE_PUG_PROJECT.landingPartial, LARGE_PUG_PROJECT.appPartial, LARGE_PUG_PROJECT.adminPartial]);
+        expect(changesOf(plan).map((change) => change.path)).toEqual([LARGE_PUG_PROJECT.mainPartial, LARGE_PUG_PROJECT.landingPartial]);
+        expect(changesOf(plan)[1].after).toBe(`script(src="/js/landing.js")\n${PUG_LINE}\n`);
+        const none = planRule('express-pug', folder, values(), []);
+        expect(changesOf(none).map((change) => change.path)).toEqual([LARGE_PUG_PROJECT.mainPartial]);
+    });
+
+    it('with the rule about sign-in, payment and administrator pages switched off, treats every page alike', () => {
+        const folder = emptyTemporaryFolder();
+        writeLargePugProject(folder);
+        const plan = planRule('express-pug', folder, values(), undefined, { includeSensitivePages: true });
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.sensitivePages ?? []).toEqual([]);
+        expect(plan.sharedWithSensitive ?? []).toEqual([]);
+        expect(plan.otherPlaces?.map((place) => [place.partial, place.pages.length])).toEqual([[LARGE_PUG_PROJECT.appPartial, 5], [LARGE_PUG_PROJECT.landingPartial, 3], [LARGE_PUG_PROJECT.adminPartial, 2], [null, 3]]);
+    });
+
+    it('does not offer a layout whose pages are mostly sign-in or administrator pages, and says when a few of a layout\'s pages are', () => {
+        const folder = emptyTemporaryFolder();
+        const layout = 'doctype html\nhtml\n    body\n        block content\n';
+        write(folder, 'views/layout.pug', layout);
+        for (const name of ['index', 'about', 'pricing', 'contact', 'signup']) write(folder, `views/${name}.pug`, 'extends layout\n\nblock content\n    h1 Page\n');
+        write(folder, 'views/manage/layout.pug', layout);
+        for (const name of ['users', 'invoices', 'impersonate']) write(folder, `views/manage/${name}.pug`, 'extends layout\n\nblock content\n    h1 Screen\n');
+        write(folder, 'views/login.pug', pugPage('Log in', []));
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        // One layout is left: no question about which.
+        expect(plan.changes.map((change) => change.path)).toEqual(['views/layout.pug']);
+        expect(plan.sensitivePages).toEqual(['views/login.pug', 'views/manage/layout.pug']);
+        expect(plan.sharedWithSensitive).toEqual([{ file: 'views/layout.pug', sensitive: ['views/signup.pug'], of: 5 }]);
+    });
+
+    it('still uses the layout when most pages extend it', () => {
+        const folder = emptyTemporaryFolder();
+        const layout = 'doctype html\nhtml\n    body\n        block content\n        include common/scripts\n';
+        write(folder, 'views/layout.pug', layout);
+        write(folder, 'views/common/scripts.pug', 'script(src="/js/site.js")\n');
+        for (let index = 1; index <= 12; index += 1) write(folder, `views/page-${index}.pug`, `extends layout\n\nblock content\n    h1 Page ${index}\n`);
+        // Five pages of their own share the same partial: enough to be a group, not the majority of the website.
+        for (let index = 1; index <= 5; index += 1) write(folder, `views/landing-${index}.pug`, pugPage(`Landing ${index}`, ['include common/scripts']));
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.sharedPlace).toBeUndefined();
+        expect(plan.changes.map((change) => change.path)).toEqual(['views/landing-1.pug', 'views/landing-2.pug', 'views/landing-3.pug', 'views/landing-4.pug', 'views/landing-5.pug', 'views/layout.pug']);
+        expect(plan.changes[5].after).toBe(`${layout}        ${PUG_LINE}\n`);
+    });
+
+    it('does not take a partial that too few pages include: each page is then a document of its own, and the partial is named as the best shared place', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'views/common/scripts.pug', 'script(src="/js/site.js")\n');
+        for (let index = 1; index <= 6; index += 1) write(folder, `views/shared-${index}.pug`, pugPage(`Shared ${index}`, ['include common/scripts']));
+        for (let index = 1; index <= 19; index += 1) write(folder, `views/alone-${String(index).padStart(2, '0')}.pug`, pugPage(`Alone ${index}`, []));
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes).toHaveLength(25);
+        expect(plan.sharedPlace).toBeUndefined();
+        expect(plan.bestSharedPlace).toEqual({ file: 'views/common/scripts.pug', pages: 6, of: 25 });
+    });
+
+    it('does not use a partial that ends inside a block of script: it falls back to the pages, and says why', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'views/common/scripts.pug', 'script(src="/js/site.js")\nscript.\n    window.site = { ready: true };\n');
+        for (let index = 1; index <= 8; index += 1) write(folder, `views/page-${index}.pug`, pugPage(`Page ${index}`, ['include common/scripts']));
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.sharedPlace).toBeUndefined();
+        expect(plan.changes.map((change) => change.path)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((index) => `views/page-${index}.pug`));
+        expect(plan.sharedPlaceRefused).toBe('views/common/scripts.pug, which 8 of your 8 pages include, ends inside a block of text, so the line cannot be added at its end.');
+    });
+});
+
+describe('sign-in, payment and administrator pages', () => {
+    it('are left out of the plan for plain HTML pages, under their own name, and are back in it with the rule switched off', () => {
+        const folder = copyOfTestProject('html');
+        for (const file of ['login.html', 'checkout/index.html', 'admin/users.html', 'account/settings.html', 'cardboard.html']) write(folder, file, PAGE);
+        const plan = planRule('html', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['about.html', 'cardboard.html', 'index.html', 'pages/contact.html']);
+        expect(plan.sensitivePages).toEqual(['account/settings.html', 'admin/users.html', 'checkout/index.html', 'login.html']);
+        expect(plan.leftOut).toEqual([]);
+        const all = planRule('html', folder, values(), undefined, { includeSensitivePages: true });
+        expect(changesOf(all)).toHaveLength(8);
+    });
+
+    it('are left out for Astro, and a layout that mostly such pages use is left out with them', () => {
+        const folder = emptyTemporaryFolder();
+        const layout = '---\n---\n<html>\n    <body>\n        <slot />\n    </body>\n</html>\n';
+        const page = (name: string) => `---\nimport Base from '../layouts/${name}.astro';\n---\n<Base><h1>Page</h1></Base>\n`;
+        write(folder, 'src/layouts/Site.astro', layout);
+        write(folder, 'src/layouts/Console.astro', layout);
+        for (const name of ['index', 'about', 'pricing', 'signup']) write(folder, `src/pages/${name}.astro`, page('Site'));
+        for (const name of ['billing', 'invoices', 'users']) write(folder, `src/pages/${name}.astro`, page('Console'));
+        write(folder, 'src/pages/login.astro', '---\n---\n<html>\n    <body>\n        <h1>Log in</h1>\n    </body>\n</html>\n');
+        const plan = planRule('astro', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['src/layouts/Site.astro']);
+        expect(plan.sensitivePages).toEqual(['src/layouts/Console.astro', 'src/pages/login.astro']);
+        expect(plan.sharedWithSensitive).toEqual([{ file: 'src/layouts/Site.astro', sensitive: ['src/pages/signup.astro'], of: 4 }]);
+    });
+
+    it('are named for a React or a Next.js app, where the agent is rendered once for all of it', () => {
+        const next = copyOfTestProject('nextjs');
+        for (const route of ['(auth)/login', 'dashboard/billing', 'admin/users', 'blog']) write(next, `app/${route}/page.tsx`, 'export default function Page() {\n    return <h1>Page</h1>;\n}\n');
+        const nextPlan = planRule('nextjs', next, values());
+        if (nextPlan.kind !== 'changes') throw new Error(JSON.stringify(nextPlan));
+        expect(nextPlan.sensitiveScreens).toEqual(['app/(auth)/login/page.tsx', 'app/admin/users/page.tsx', 'app/dashboard/billing/page.tsx']);
+        const react = copyOfTestProject('react-vite');
+        write(react, 'src/pages/Checkout.tsx', 'export function Checkout() {\n    return <h1>Checkout</h1>;\n}\n');
+        const reactPlan = planRule('react-vite', react, values());
+        expect(reactPlan.kind === 'changes' ? reactPlan.sensitiveScreens : []).toEqual(['src/pages/Checkout.tsx']);
+        expect(changesOf(planRule('react-vite', copyOfTestProject('react-vite'), values()))).toHaveLength(1);
+        const plain = planRule('react-vite', copyOfTestProject('react-vite'), values());
+        expect(plain.kind === 'changes' ? plain.sensitiveScreens ?? [] : ['x']).toEqual([]);
+    });
+});
+
+describe('pages that a documentation generator wrote', () => {
+    const generated = (title: string) => `<!DOCTYPE html>\n<html lang="en">\n<head>\n    <title>${title}</title>\n</head>\n<body>\n    <div id="main"><h1>${title}</h1></div>\n    <footer>Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.3</a></footer>\n</body>\n</html>\n`;
+
+    it('are not the place for the line: with nothing else in the project, the rule does not apply and names the generator', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'library', scripts: { jsdoc: 'jsdoc -c ./jsdoc.json' }, devDependencies: { jsdoc: '^4.0.3' } }));
+        for (const name of ['index', 'global', 'module-add']) write(folder, `docs/${name}.html`, generated(name));
+        const plan = planRule('html', folder, values());
+        expect(plan.kind).toBe('does-not-apply');
+        expect(plan.kind === 'does-not-apply' ? plan.why : '').toBe('Every page here was written by JSDoc (3 pages), not by hand: change the generator\'s template instead.');
+    });
+
+    it('are left out as a group beside the pages a person wrote', () => {
+        const folder = copyOfTestProject('html');
+        for (const name of ['index', 'global', 'module-add']) write(folder, `docs/${name}.html`, generated(name));
+        write(folder, 'api/index.html', '<!DOCTYPE html>\n<html>\n<head>\n<meta name="generator" content="TypeDoc 0.25.4">\n</head>\n<body>\n</body>\n</html>\n');
+        const plan = planRule('html', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['about.html', 'index.html', 'pages/contact.html']);
+        expect(plan.generatedPages).toEqual([
+            { generator: 'JSDoc', pages: ['docs/global.html', 'docs/index.html', 'docs/module-add.html'] },
+            { generator: 'TypeDoc', pages: ['api/index.html'] },
+        ]);
+        expect(plan.leftOut).toEqual([]);
+    });
+});
+
+describe('a server\'s template in an .html file', () => {
+    it('is never edited, even when the plain-HTML rule is asked for by name', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'forum', dependencies: { 'ejs-mate': '2.3.0', express: '4.16.0' } }));
+        write(folder, 'views/layout.html', '<!DOCTYPE html>\n<html>\n<head>\n  <title><%= pageTitle %></title>\n</head>\n<body>\n  <%- body %>\n</body>\n</html>\n');
+        write(folder, 'views/index.html', '<%- layout("layout") %>\n<h1>Topics</h1>\n');
+        write(folder, 'public/help.html', PAGE);
+        const plan = planRule('html', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['public/help.html']);
+        expect(plan.leftOut).toEqual([{ path: 'views/layout.html', why: 'it is a template of a site generator, not a plain page' }]);
+    });
+});
+
+describe('a project of another kind in a folder below an Express and Pug or an Astro project', () => {
+    const ANGULAR = JSON.stringify({ name: 'frontend', dependencies: { '@angular/core': '^20.0.0' } });
+
+    it('is named, and when the project has three Pug templates or fewer the plan says the website may be that project', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'shop-server', dependencies: { express: '^4.22.1', pug: '^3.0.3' } }));
+        write(folder, 'views/promotion.pug', 'doctype html\nhtml\n  head\n    title Promotion\n  body\n    h1 Promotion\n');
+        write(folder, 'frontend/package.json', ANGULAR);
+        write(folder, 'frontend/src/index.html', '<!doctype html>\n<html>\n<body>\n  <app-root></app-root>\n</body>\n</html>\n');
+        write(folder, 'frontend/src/app/banner.pug', 'doctype html\nhtml\n  body\n    h1 Banner\n');
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        // A template inside the separate project is that project's own.
+        expect(plan.changes.map((change) => change.path)).toEqual(['views/promotion.pug']);
+        expect(plan.separateProjects).toEqual([{ folder: 'frontend', what: 'a separate Angular app' }]);
+        expect(plan.websiteMayBe).toEqual({ folder: 'frontend', what: 'a separate Angular app', templates: 1 });
+    });
+
+    it('is named and nothing more is said when the project has more Pug templates than that, or no such folder', () => {
+        const folder = copyOfTestProject('express-pug');
+        write(folder, 'views/contact.pug', 'extends layout\n\nblock content\n    h1 Contact\n');
+        write(folder, 'frontend/package.json', ANGULAR);
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.separateProjects).toEqual([{ folder: 'frontend', what: 'a separate Angular app' }]);
+        expect(plan.websiteMayBe).toBeUndefined();
+        // A folder below that only holds tooling is part of this project.
+        const tooling = copyOfTestProject('express-pug');
+        write(tooling, 'styles/package.json', JSON.stringify({ name: 'styles', devDependencies: { sass: '^1.71.1' } }));
+        const plain = planRule('express-pug', tooling, values());
+        expect(plain.kind === 'changes' ? plain.separateProjects : null).toEqual([]);
+    });
+
+    it('is named for an Astro project too, and its .astro files are not changed', () => {
+        const folder = copyOfTestProject('astro');
+        write(folder, 'src/admin-app/package.json', JSON.stringify({ name: 'admin-app', dependencies: { vue: '3.5.0' } }));
+        write(folder, 'docs/package.json', JSON.stringify({ name: 'docs', dependencies: { astro: '5.0.0' } }));
+        write(folder, 'docs/src/layouts/Docs.astro', '---\n---\n<html>\n    <body>\n        <slot />\n    </body>\n</html>\n');
+        const plan = planRule('astro', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.separateProjects).toEqual([{ folder: 'docs', what: 'a separate Astro site' }, { folder: 'src/admin-app', what: 'a separate Vue app' }]);
+        expect(plan.changes.every((change) => !change.path.startsWith('docs/'))).toBe(true);
+    });
+});
+
+describe('a page that is shown inside another page', () => {
+    it('is left alone and named, in a plain website and in an Astro site too', () => {
+        const html = copyOfTestProject('html');
+        write(html, 'widget-iframe.html', PAGE);
+        write(html, 'embed/index.html', PAGE);
+        write(html, 'embedded-systems.html', PAGE);
+        const htmlPlan = planRule('html', html, values());
+        if (htmlPlan.kind !== 'changes') throw new Error(JSON.stringify(htmlPlan));
+        expect(htmlPlan.changes.map((change) => change.path)).toEqual(['about.html', 'embedded-systems.html', 'index.html', 'pages/contact.html']);
+        expect(htmlPlan.notPicked).toEqual([
+            { path: 'embed/index.html', why: 'it is shown inside another page' },
+            { path: 'widget-iframe.html', why: 'it is shown inside another page' },
+        ]);
+        const astro = copyOfTestProject('astro');
+        write(astro, 'src/pages/player.embed.astro', '---\n---\n<html>\n    <body>\n        <h1>Player</h1>\n    </body>\n</html>\n');
+        const astroPlan = planRule('astro', astro, values());
+        if (astroPlan.kind !== 'changes') throw new Error(JSON.stringify(astroPlan));
+        expect(astroPlan.changes.map((change) => change.path)).not.toContain('src/pages/player.embed.astro');
+        expect(astroPlan.notPicked).toEqual([{ path: 'src/pages/player.embed.astro', why: 'it is shown inside another page' }]);
     });
 });

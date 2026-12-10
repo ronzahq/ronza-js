@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { addScriptToPugBody, countPugBodies, pugExtendsTargets } from './pug.ts';
-import { fixture, testProjectFile } from './test-support.ts';
+import { addScriptToPugBody, appendToPugPartial, countPugBodies, includesAtTheEndOfBody, pugExtendsTargets } from './pug.ts';
+import { fixture, pugPage, testProjectFile } from './test-support.ts';
 
 const SCRIPT = 'script(async src="https://cdn.ronza.ai/w/pk_test123.js")';
 
@@ -58,5 +58,39 @@ describe('what a Pug template extends', () => {
         expect(pugExtendsTargets(testProjectFile('express-pug', 'views/index.pug'))).toEqual(['layout']);
         expect(pugExtendsTargets('extends ../layouts/main.pug\n\nblock content\n')).toEqual(['../layouts/main.pug']);
         expect(pugExtendsTargets(testProjectFile('express-pug', 'views/layout.pug'))).toEqual([]);
+    });
+});
+
+describe('the partials a page includes at the end of its body', () => {
+    it('are the includes among the last children of body, with the scripts and comments around them', () => {
+        expect(includesAtTheEndOfBody(pugPage('Home', ['include ../common/scripts']))).toEqual(['../common/scripts']);
+        expect(includesAtTheEndOfBody(pugPage('Home', ['include common/footer', 'include common/scripts.pug', 'script(src="/js/page.js")', '//- the end']))).toEqual(['common/footer', 'common/scripts.pug']);
+        expect(includesAtTheEndOfBody(pugPage('Home', ['include common/scripts', 'script.', '    window.page = "home"']))).toEqual(['common/scripts']);
+    });
+
+    it('are not an include further up, one nested in another element, or one of a template with no body', () => {
+        expect(includesAtTheEndOfBody(['html', '    body', '        include common/header', '        h1 Home', '        p Text', ''].join('\n'))).toEqual([]);
+        expect(includesAtTheEndOfBody(['html', '    body', '        .page', '            include common/scripts', ''].join('\n'))).toEqual([]);
+        expect(includesAtTheEndOfBody('extends layout\n\nblock content\n    include common/scripts\n')).toEqual([]);
+        expect(includesAtTheEndOfBody(pugPage('Home', []))).toEqual([]);
+    });
+});
+
+describe('the script at the end of a partial', () => {
+    const SCRIPT_LINE = 'script(async src="https://cdn.ronza.ai/w/pk_test123.js")';
+
+    it('is appended as a line of its own, at the partial\'s own level, with its line endings', () => {
+        expect(appendToPugPartial('script(src="/js/vendor.js")\nscript(src="/js/site.js")\n', SCRIPT_LINE)).toEqual({ ok: true, text: `script(src="/js/vendor.js")\nscript(src="/js/site.js")\n${SCRIPT_LINE}\n` });
+        expect(appendToPugPartial('script(src="/js/site.js")', SCRIPT_LINE)).toEqual({ ok: true, text: `script(src="/js/site.js")\n${SCRIPT_LINE}` });
+        expect(appendToPugPartial('script(src="/js/site.js")\r\n\r\n', SCRIPT_LINE)).toEqual({ ok: true, text: `script(src="/js/site.js")\r\n${SCRIPT_LINE}\r\n\r\n` });
+        expect(appendToPugPartial('.scripts\n\tscript(src="/js/site.js")\n', SCRIPT_LINE)).toEqual({ ok: true, text: `.scripts\n\tscript(src="/js/site.js")\n${SCRIPT_LINE}\n` });
+        expect(appendToPugPartial('//- The scripts of every page.\n', SCRIPT_LINE)).toEqual({ ok: true, text: `//- The scripts of every page.\n${SCRIPT_LINE}\n` });
+    });
+
+    it('is refused when the partial ends inside a block of text or an unfinished tag', () => {
+        expect(appendToPugPartial('script(src="/js/site.js")\nscript.\n    window.site = { ready: true };\n', SCRIPT_LINE)).toEqual({ ok: false, reason: 'ends-inside-a-block' });
+        expect(appendToPugPartial('p\n    | The last line of the page\n', SCRIPT_LINE)).toEqual({ ok: false, reason: 'ends-inside-a-block' });
+        expect(appendToPugPartial('script(\n    src="/js/site.js"\n    defer\n', SCRIPT_LINE)).toEqual({ ok: false, reason: 'ends-inside-a-block' });
+        expect(appendToPugPartial('', SCRIPT_LINE)).toEqual({ ok: false, reason: 'empty' });
     });
 });

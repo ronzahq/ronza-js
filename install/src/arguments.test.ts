@@ -5,14 +5,14 @@ describe('the command line', () => {
     it('has every switch off by default', () => {
         expect(parseArguments([])).toEqual({
             kind: 'run',
-            options: { dir: null, framework: null, channel: null, dryRun: false, yes: false, ignoreGitChanges: false, wait: true, packageInstall: true },
+            options: { dir: null, framework: null, channel: null, dryRun: false, yes: false, ignoreGitChanges: false, allowManyFiles: false, includeSensitivePages: false, listPages: false, wait: true, packageInstall: true },
         });
     });
 
     it('reads every switch of the command', () => {
-        expect(parseArguments(['--dir', 'site', '--framework', 'astro', '--channel', 'center', '--dry-run', '--yes', '--ignore-git-changes', '--no-wait', '--no-package-install'])).toEqual({
+        expect(parseArguments(['--dir', 'site', '--framework', 'astro', '--channel', 'center', '--dry-run', '--yes', '--ignore-git-changes', '--allow-many-files', '--include-sensitive-pages', '--list-pages', '--no-wait', '--no-package-install'])).toEqual({
             kind: 'run',
-            options: { dir: 'site', framework: 'astro', channel: 'center', dryRun: true, yes: true, ignoreGitChanges: true, wait: false, packageInstall: false },
+            options: { dir: 'site', framework: 'astro', channel: 'center', dryRun: true, yes: true, ignoreGitChanges: true, allowManyFiles: true, includeSensitivePages: true, listPages: true, wait: false, packageInstall: false },
         });
         expect(parseArguments(['--dir=site', '--channel=bubble'])).toMatchObject({ kind: 'run', options: { dir: 'site', channel: 'bubble' } });
     });

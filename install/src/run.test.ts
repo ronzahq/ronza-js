@@ -10,7 +10,10 @@ import {
     agentAnswer, SEEN_ON_LOCALHOST, STAND_IN_DEVICE_CODE, STAND_IN_PROMPT, STAND_IN_TOKEN, STAND_IN_USER_CODE, STAND_IN_VERIFICATION_ADDRESS, startStandIn,
     type StandIn,
 } from './stand-in.test-support.ts';
-import { copyOfFixtureFolder, copyOfTestProject, emptyTemporaryFolder, fixture, removeTemporaryFolders, snapshotOfFolder, testProjectFile, TEST_CENTER_LINE, TEST_KEY, TEST_LINE } from './test-support.ts';
+import {
+    copyOfFixtureFolder, copyOfTestProject, emptyTemporaryFolder, fixture, LARGE_PUG_PROJECT, pugPage, removeTemporaryFolders, snapshotOfFolder, testProjectFile, TEST_CENTER_LINE, TEST_KEY,
+    TEST_LINE, writeLargePugProject,
+} from './test-support.ts';
 
 /**
  * The whole run, against the stand-in server. The terminal, the clock, the browser, git and the package manager are
@@ -443,9 +446,9 @@ describe('several places that fit', () => {
         const folder = emptyTemporaryFolder();
         write(folder, 'package.json', JSON.stringify({ dependencies: { express: '5.2.1', pug: '3.0.4' } }));
         write(folder, 'views/layouts/shop.pug', fixture('pug/layout-shop.pug'));
-        write(folder, 'views/layouts/admin.pug', fixture('pug/layout-admin.pug'));
+        write(folder, 'views/layouts/blog.pug', fixture('pug/layout-admin.pug'));
         write(folder, 'views/index.pug', 'extends layouts/shop\n\nblock content\n  h1 Shop\n');
-        write(folder, 'views/admin/index.pug', 'extends ../layouts/admin\n\nblock content\n  h1 Admin\n');
+        write(folder, 'views/blog/index.pug', 'extends ../layouts/blog\n\nblock content\n  h1 Admin\n');
         return folder;
     }
 
@@ -453,17 +456,17 @@ describe('several places that fit', () => {
         const folder = projectWithTwoLayouts();
         const outcome = await run(folder, ['--no-wait'], { answers: ['2', 'y', ''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
-        expect(outcome.output).toContain('1. views/layouts/admin.pug');
+        expect(outcome.output).toContain('1. views/layouts/blog.pug');
         expect(outcome.output).toContain('2. views/layouts/shop.pug');
         expect(readFileSync(path.join(folder, 'views/layouts/shop.pug'), 'utf8')).toBe(`${fixture('pug/layout-shop.pug')}    script(async src="https://cdn.ronza.ai/w/${TEST_KEY}.js")\n`);
-        expect(readFileSync(path.join(folder, 'views/layouts/admin.pug'), 'utf8')).toBe(fixture('pug/layout-admin.pug'));
+        expect(readFileSync(path.join(folder, 'views/layouts/blog.pug'), 'utf8')).toBe(fixture('pug/layout-admin.pug'));
     });
 
     it('can all be chosen', async () => {
         const folder = projectWithTwoLayouts();
         const outcome = await run(folder, ['--no-wait'], { answers: ['a', 'y', ''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
-        expect(readFileSync(path.join(folder, 'views/layouts/admin.pug'), 'utf8')).toContain('script(async src=');
+        expect(readFileSync(path.join(folder, 'views/layouts/blog.pug'), 'utf8')).toContain('script(async src=');
         expect(readFileSync(path.join(folder, 'views/layouts/shop.pug'), 'utf8')).toContain('script(async src=');
     });
 
@@ -472,7 +475,7 @@ describe('several places that fit', () => {
         const before = snapshotOfFolder(folder);
         const outcome = await run(folder, UNATTENDED, { interactive: false });
         expect(outcome.exitCode).toBe(1);
-        expect(outcome.output).toContain('views/layouts/admin.pug');
+        expect(outcome.output).toContain('views/layouts/blog.pug');
         expect(outcome.output).toContain('views/layouts/shop.pug');
         expect(snapshotOfFolder(folder)).toEqual(before);
         expect(standIn.requests).toEqual([]);
@@ -1832,5 +1835,493 @@ describe('a folder below the project that is a project of another kind', () => {
         const after = snapshotOfFolder(folder);
         expect(after['admin/src/index.html']).toBe(before['admin/src/index.html']);
         expect(after['styles/preview.html']).toContain(TEST_LINE);
+    });
+});
+
+const SENSITIVE_HEADING = (count: number) => `Left alone: sign-in, payment and administrator pages (${count}). A chat agent's script should not run on pages that show passwords, payment details or other people's data. Add the line to one of them by hand if you want the agent there.`;
+const LIST_PAGES_HINT = 'Run again with --list-pages to print every page.';
+
+function changedFiles(before: Record<string, string>, after: Record<string, string>): string[] {
+    return Object.keys(after).filter((file) => after[file] !== before[file]).sort();
+}
+
+describe('a large Express and Pug website whose pages share a partial', () => {
+    const PUG_LINE = `script(async src="https://cdn.ronza.ai/w/${TEST_KEY}.js")`;
+    const ASK_LANDING = `Add it to ${LARGE_PUG_PROJECT.landingPartial} as well, for those 3 pages? (y/N) `;
+    const COVERS = `The line goes into ${LARGE_PUG_PROJECT.mainPartial}, which 30 of your 43 pages include.`;
+
+    function largeProject(): string {
+        const folder = emptyTemporaryFolder();
+        writeLargePugProject(folder);
+        return folder;
+    }
+
+    it('gets one edit, in the partial; the plan says what that covers, lists the rest in groups, and asks about the other partial', async () => {
+        const folder = largeProject();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--no-wait'], { answers: ['n', 'y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions.slice(0, 2)).toEqual([ASK_LANDING, 'Make this change? (y/N) ']);
+        const plan = outcome.output.slice(0, outcome.output.indexOf('Make this change? (y/N) '));
+        expect(plan).toContain(COVERS);
+        expect(plan).toContain(`  3 pages include ${LARGE_PUG_PROJECT.landingPartial}:\n    views/campaign/offer-1.pug\n    views/campaign/offer-2.pug\n    views/campaign/offer-3.pug`);
+        expect(plan).toContain('  6 pages include no shared partial, and are left for you to decide:\n    views/404.pug\n    views/app/screen-1.pug\n    views/app/screen-2.pug\n    views/app/screen-3.pug\n    views/app/screen-4.pug\n    and 1 more');
+        expect(plan).toContain('Left alone:\n  views/emails/welcome.pug (it is an email, not a page of the website)\n  views/frontend/widget_iframe.pug (it is shown inside another page)');
+        // One diff, of one file: no page is listed line by line.
+        expect(plan.match(/^\+\+\+ b\//gm)).toHaveLength(1);
+        expect(plan).toContain(`+++ b/${LARGE_PUG_PROJECT.mainPartial}`);
+        expect(plan).not.toContain('views/frontend/page-01.pug');
+
+        const after = snapshotOfFolder(folder);
+        expect(changedFiles(before, after)).toEqual([LARGE_PUG_PROJECT.mainPartial]);
+        expect(after[LARGE_PUG_PROJECT.mainPartial]).toBe(`script(src="/js/vendor.js")\nscript(src="/js/site.js")\n${PUG_LINE}\n`);
+        // The end says again what is not covered.
+        const closing = outcome.output.slice(outcome.output.indexOf('Files changed:'));
+        expect(closing).toContain(`  3 pages include ${LARGE_PUG_PROJECT.landingPartial}:`);
+        expect(closing).toContain('  6 pages include no shared partial, and are left for you to decide:');
+    });
+
+    it('leaves sign-in and administrator pages alone under a heading of their own, and never offers a partial that mostly such pages include', async () => {
+        const folder = largeProject();
+        const outcome = await run(folder, ['--no-wait'], { answers: ['n', 'y', ''] });
+        const plan = outcome.output.slice(0, outcome.output.indexOf('Make this change? (y/N) '));
+        const heading = `${SENSITIVE_HEADING(4)}\n  views/admin/admin-1.pug\n  views/admin/admin-2.pug\n  views/frontend/login.pug\n  views/frontend/reset.pug`;
+        expect(plan).toContain(heading);
+        expect(outcome.output.split(heading)).toHaveLength(3);
+        // The partial of the administrator's pages, and the one whose own name says it is the signed-in app's, are not offered.
+        expect(outcome.output).not.toContain(LARGE_PUG_PROJECT.adminPartial);
+        expect(outcome.output).not.toContain(LARGE_PUG_PROJECT.appPartial);
+        // A sign-up page shares the main partial: the plan says that the line reaches it.
+        expect(plan).toContain(`${COVERS}\n1 of the 30 pages that include it is a sign-in or payment page: views/frontend/signup.pug. The line will be on that page too, because it shares this file. To keep it off that page, add the line page by page instead.`);
+    });
+
+    it('adds the line to another partial too when the person says yes for that group', async () => {
+        const folder = largeProject();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', 'y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(changedFiles(before, snapshotOfFolder(folder))).toEqual([LARGE_PUG_PROJECT.mainPartial, LARGE_PUG_PROJECT.landingPartial]);
+        const closing = outcome.output.slice(outcome.output.indexOf('Files changed:'));
+        expect(closing).not.toContain(`pages include ${LARGE_PUG_PROJECT.landingPartial}`);
+        expect(closing).toContain('  6 pages include no shared partial, and are left for you to decide:');
+    });
+
+    it('with no terminal, changes the main partial only and lists the groups; --yes does not answer for the other groups', async () => {
+        const folder = largeProject();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions).toEqual([]);
+        expect(changedFiles(before, snapshotOfFolder(folder))).toEqual([LARGE_PUG_PROJECT.mainPartial]);
+        expect(outcome.output).toContain(`  3 pages include ${LARGE_PUG_PROJECT.landingPartial}:`);
+        expect(outcome.output).toContain(SENSITIVE_HEADING(4));
+        const stopped = await run(largeProject(), [], { interactive: false });
+        expect(stopped.exitCode).toBe(1);
+        expect(stopped.output).toContain(COVERS);
+    });
+
+    it('with --include-sensitive-pages treats every page alike: the other partials are asked about, and nothing is set apart', async () => {
+        const folder = largeProject();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--no-wait', '--include-sensitive-pages'], { answers: ['n', 'n', 'y', 'y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions.slice(0, 4)).toEqual([
+            `Add it to ${LARGE_PUG_PROJECT.appPartial} as well, for those 5 pages? (y/N) `,
+            ASK_LANDING,
+            `Add it to ${LARGE_PUG_PROJECT.adminPartial} as well, for those 2 pages? (y/N) `,
+            'Make this change? (y/N) ',
+        ]);
+        expect(outcome.output).not.toContain('Left alone: sign-in');
+        expect(outcome.output).not.toContain('is a sign-in or payment page');
+        expect(changedFiles(before, snapshotOfFolder(folder))).toEqual([LARGE_PUG_PROJECT.adminPartial, LARGE_PUG_PROJECT.mainPartial]);
+    });
+
+    it('the test project of that shape gets the one line in its partial, and its other pages are named', async () => {
+        const folder = copyOfTestProject('express-pug-partials');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(changedFiles(before, snapshotOfFolder(folder))).toEqual(['views/common/frontend_scripts.pug']);
+        expect(readFileSync(path.join(folder, 'views/common/frontend_scripts.pug'), 'utf8')).toBe(`script(src="/js/site.js")\n${PUG_LINE}\n`);
+        expect(outcome.output).toContain('The line goes into views/common/frontend_scripts.pug, which 6 of your 9 pages include.');
+        expect(outcome.output).toContain(`${SENSITIVE_HEADING(2)}\n  views/account/index.pug\n  views/account/settings.pug`);
+        expect(outcome.output).toContain('  1 page includes no shared partial, and is left for you to decide:\n    views/status.pug');
+        expect(outcome.output).not.toContain('views/common/backend_scripts.pug');
+    });
+
+    it('names only the first five pages of a long group, counts the rest, and says how to see them all', async () => {
+        const folder = largeProject();
+        for (let index = 6; index <= 12; index += 1) write(folder, `views/campaign/offer-${String(index).padStart(2, '0')}.pug`, pugPage(`Offer ${index}`, ['include ../common/v3/landing_scripts']));
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.output).toContain(`  10 pages include ${LARGE_PUG_PROJECT.landingPartial}:\n    views/campaign/offer-06.pug\n    views/campaign/offer-07.pug\n    views/campaign/offer-08.pug\n    views/campaign/offer-09.pug\n    views/campaign/offer-1.pug\n    and 5 more`);
+        expect(outcome.output).toContain(LIST_PAGES_HINT);
+    });
+});
+
+describe('sign-in, payment and administrator pages of the other kinds of project', () => {
+    const PAGE = '<!doctype html>\n<html>\n<body>\n<h1>Page</h1>\n</body>\n</html>\n';
+
+    it('plain HTML: are never changed with no terminal, are named under their heading, and are changed with --include-sensitive-pages', async () => {
+        const folder = copyOfTestProject('html');
+        for (const file of ['login.html', 'admin/index.html', 'checkout/card.html']) write(folder, file, PAGE);
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(changedFiles(before, snapshotOfFolder(folder))).toEqual(['about.html', 'index.html', 'pages/contact.html']);
+        const heading = `${SENSITIVE_HEADING(3)}\n  admin/index.html\n  checkout/card.html\n  login.html`;
+        expect(outcome.output.split(heading)).toHaveLength(3);
+        // Leaving them alone is not a partial install: nothing is said of "3 of 6 pages".
+        expect(outcome.output).not.toContain('of 6 pages');
+
+        const all = copyOfTestProject('html');
+        for (const file of ['login.html', 'admin/index.html', 'checkout/card.html']) write(all, file, PAGE);
+        const withFlag = await run(all, [...UNATTENDED, '--include-sensitive-pages'], { interactive: false });
+        expect(withFlag.exitCode, withFlag.output).toBe(0);
+        expect(readFileSync(path.join(all, 'login.html'), 'utf8')).toContain(TEST_LINE);
+        expect(withFlag.output).not.toContain('Left alone: sign-in');
+    });
+
+    it('plain HTML: names five of many and counts the rest', async () => {
+        const folder = copyOfTestProject('html');
+        for (let index = 1; index <= 8; index += 1) write(folder, `admin/screen-${index}.html`, PAGE);
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.output).toContain(`${SENSITIVE_HEADING(8)}\n  admin/screen-1.html\n  admin/screen-2.html\n  admin/screen-3.html\n  admin/screen-4.html\n  admin/screen-5.html\n  and 3 more`);
+    });
+
+    it('a project with nothing but such pages is not changed, and is told about the flag', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'login.html', PAGE);
+        write(folder, 'admin/index.html', PAGE);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.output).toContain('The only pages here are sign-in, payment or administrator pages (admin/index.html, login.html), which the installer leaves alone. To add the line to them, run again with --include-sensitive-pages.');
+    });
+
+    it('Astro: a layout that a sign-up page uses is changed and the plan says so', async () => {
+        const folder = copyOfTestProject('astro');
+        const layouts = Object.keys(snapshotOfFolder(folder)).filter((file) => file.startsWith('src/layouts/') && file.endsWith('.astro'));
+        expect(layouts.length).toBeGreaterThan(0);
+        const layoutName = path.basename(layouts[0]);
+        write(folder, 'src/pages/signup.astro', `---\nimport Layout from '../layouts/${layoutName}';\n---\n<Layout><h1>Sign up</h1></Layout>\n`);
+        write(folder, 'src/pages/login.astro', '---\n---\n<html>\n    <body>\n        <h1>Log in</h1>\n    </body>\n</html>\n');
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.output).toMatch(new RegExp(`1 of the \\d+ pages that use ${layouts[0].replace(/[.]/g, '\\.')} is a sign-in or payment page: src/pages/signup\\.astro\\. The line will be on that page too, because it shares this file\\.`));
+        expect(outcome.output).toContain(`${SENSITIVE_HEADING(1)}\n  src/pages/login.astro`);
+    });
+
+    it('Next.js and React: the plan says that the agent will be on such screens too, and how to keep it off one', async () => {
+        const next = copyOfTestProject('nextjs');
+        for (const route of ['(auth)/login', 'dashboard/billing', 'admin/users', 'admin/invoices', 'blog']) write(next, `app/${route}/page.tsx`, 'export default function Page() {\n    return <h1>Page</h1>;\n}\n');
+        const outcome = await run(next, ['--dry-run'], { interactive: false });
+        const sentence = 'This app also has sign-in, payment or administrator screens (app/(auth)/login/page.tsx, app/admin/invoices/page.tsx, app/admin/users/page.tsx and 1 more). The agent is rendered once for the whole app, so it will be on them too. To keep its launcher off a screen, call Ronza(\'hide\') there, or render the agent only in the public part of the app.';
+        expect(outcome.output).toContain(sentence);
+        expect(outcome.output.indexOf(sentence)).toBeLessThan(outcome.output.indexOf('Dry run: nothing was changed.'));
+        const plain = await run(copyOfTestProject('nextjs'), ['--dry-run'], { interactive: false });
+        expect(plain.output).not.toContain('This app also has');
+        const react = copyOfTestProject('react-vite');
+        write(react, 'src/pages/Checkout.tsx', 'export function Checkout() {\n    return <h1>Checkout</h1>;\n}\n');
+        write(react, 'src/components/ui/card.tsx', 'export function Card() {\n    return <div />;\n}\n');
+        const reactOutcome = await run(react, ['--dry-run'], { interactive: false });
+        expect(reactOutcome.output).toContain('This app also has sign-in, payment or administrator screens (src/pages/Checkout.tsx). The agent is rendered once');
+    });
+});
+
+describe('pages that a documentation generator wrote', () => {
+    const generated = (title: string) => `<!DOCTYPE html>\n<html lang="en">\n<head>\n    <title>${title}</title>\n</head>\n<body>\n    <h1>${title}</h1>\n    <footer>Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.3</a></footer>\n</body>\n</html>\n`;
+
+    it('alone in a project: the project is not recognised, and the generator is named', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'library', devDependencies: { jsdoc: '^4.0.3' } }));
+        for (const name of ['index', 'global', 'module-add']) write(folder, `docs/${name}.html`, generated(name));
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.output).toContain('Every page here was written by JSDoc (3 pages), not by hand: change the generator\'s template instead.');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+    });
+
+    it('beside hand-written pages: left out and named as one group, before the yes and at the end', async () => {
+        const folder = copyOfTestProject('html');
+        for (const name of ['index', 'global', 'module-add', 'module-b', 'module-c', 'module-d', 'module-e']) write(folder, `docs/${name}.html`, generated(name));
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        const group = 'Not changed: 7 pages written by JSDoc. Change the generator\'s template instead.\n  docs/global.html\n  docs/index.html\n  docs/module-add.html\n  docs/module-b.html\n  docs/module-c.html\n  and 2 more';
+        expect(outcome.output.split(group)).toHaveLength(3);
+        expect(changedFiles(before, snapshotOfFolder(folder))).toEqual(['about.html', 'index.html', 'pages/contact.html']);
+    });
+});
+
+describe('an Express and Pug project beside a separate front end', () => {
+    const ASK = 'Add the agent to the Pug templates here anyway? (y/N) ';
+
+    function serverBesideAnApp(): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'shop-server', dependencies: { express: '^4.22.1', pug: '^3.0.3' } }));
+        write(folder, 'server.js', 'const express = require("express");\nconst app = express();\napp.set("view engine", "pug");\n');
+        write(folder, 'views/promotion.pug', 'doctype html\nhtml\n  head\n    title Promotion\n  body\n    h1 Promotion\n');
+        write(folder, 'frontend/package.json', JSON.stringify({ name: 'frontend', dependencies: { '@angular/core': '^20.0.0' } }));
+        write(folder, 'frontend/src/index.html', '<!doctype html>\n<html lang="en">\n<body>\n  <app-root></app-root>\n</body>\n</html>\n');
+        return folder;
+    }
+
+    it('names the separate project, says the website may be that one, and asks before anything else; the answer is no unless it is a yes', async () => {
+        const folder = serverBesideAnApp();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--no-wait', '--yes'], { answers: [''] });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.questions).toEqual([ASK]);
+        const said = outcome.output.slice(0, outcome.output.indexOf(ASK));
+        expect(said).toContain('Separate projects, not changed:\n  frontend: a separate Angular app; run the installer in that folder.');
+        expect(said).toContain('This project has 1 Pug template, and frontend is a separate Angular app. The website may be that project and not these templates.');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requests).toEqual([]);
+    });
+
+    it('goes on after a yes, and with no terminal changes nothing', async () => {
+        const folder = serverBesideAnApp();
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', 'y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions.slice(0, 2)).toEqual([ASK, 'Make this change? (y/N) ']);
+        expect(readFileSync(path.join(folder, 'views/promotion.pug'), 'utf8')).toContain('cdn.ronza.ai/w/');
+        expect(readFileSync(path.join(folder, 'frontend/src/index.html'), 'utf8')).not.toContain('cdn.ronza.ai');
+
+        const unattended = serverBesideAnApp();
+        const before = snapshotOfFolder(unattended);
+        const stopped = await run(unattended, UNATTENDED, { interactive: false });
+        expect(stopped.exitCode).toBe(1);
+        expect(stopped.output).toContain('Nothing was changed, because there is no terminal to ask in. Run the installer in frontend, or run it here in a terminal.');
+        expect(snapshotOfFolder(unattended)).toEqual(before);
+    });
+
+    it('with more templates than three, the separate project is named and the usual question is the only one', async () => {
+        const folder = copyOfTestProject('express-pug');
+        write(folder, 'views/contact.pug', 'extends layout\n\nblock content\n    h1 Contact\n');
+        write(folder, 'frontend/package.json', JSON.stringify({ name: 'frontend', dependencies: { '@angular/core': '^20.0.0' } }));
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions[0]).toBe('Make this change? (y/N) ');
+        expect(outcome.output).toContain('Separate projects, not changed:\n  frontend: a separate Angular app; run the installer in that folder.');
+    });
+});
+
+describe('a project that is not a website, or whose pages a server renders', () => {
+    it('is named, not edited, and never signed in for', async () => {
+        const electron = emptyTemporaryFolder();
+        write(electron, 'package.json', JSON.stringify({ name: 'desk', main: 'main.js', devDependencies: { electron: '33.0.0' } }));
+        write(electron, 'main.js', 'const { app, BrowserWindow } = require("electron");\n');
+        write(electron, 'index.html', '<!doctype html>\n<html>\n<body>\n</body>\n</html>\n');
+        const before = snapshotOfFolder(electron);
+        const outcome = await run(electron, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.output).toContain('This looks like an Electron app, not a website. The installer adds the agent to a website\'s pages, and does not edit this project.');
+        expect(snapshotOfFolder(electron)).toEqual(before);
+
+        const forum = emptyTemporaryFolder();
+        write(forum, 'package.json', JSON.stringify({ name: 'forum', dependencies: { 'ejs-mate': '2.3.0', express: '4.16.0' } }));
+        write(forum, 'views/layout.html', '<!DOCTYPE html>\n<html>\n<body>\n  <%- body %>\n</body>\n</html>\n');
+        write(forum, 'public/card.html', '<!doctype html><html><body>\n<div id="card"></div>\n</body></html>\n');
+        const forumBefore = snapshotOfFolder(forum);
+        const forumOutcome = await run(forum, UNATTENDED, { interactive: false });
+        expect(forumOutcome.exitCode).toBe(2);
+        expect(forumOutcome.output).toContain('This looks like an Express app with EJS templates. This version of the installer does not edit projects of that kind.');
+        expect(forumOutcome.output).toContain(`${standIn.url}/docs/install/coding-assistant`);
+        expect(snapshotOfFolder(forum)).toEqual(forumBefore);
+        expect(standIn.requests.filter((request) => !request.path.startsWith('/docs/'))).toEqual([]);
+    });
+});
+
+describe('a list that is too long to print whole', () => {
+    function manyLeftOut(): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'index.html', '<!doctype html>\n<html>\n  <body>\n    <h1>Home</h1>\n  </body>\n</html>\n');
+        for (let index = 1; index <= 35; index += 1) {
+            const name = String(index).padStart(2, '0');
+            write(folder, `examples/example-${name}.html`, `<!doctype html>\n<html>\n  <body>\n    <h1>Example ${name}</h1>\n  </body>\n  <script>\n    console.log("example ${name}");\n  </script>\n</html>\n`);
+        }
+        return folder;
+    }
+
+    it('is cut, and one line says how to get all of it', async () => {
+        const outcome = await run(manyLeftOut(), ['--dry-run'], { interactive: false });
+        expect(outcome.output).toContain('  examples/example-30.html (more of the page follows its closing body tag)\n  and 5 more');
+        expect(outcome.output).not.toContain('examples/example-31.html');
+        expect(outcome.output.split(LIST_PAGES_HINT)).toHaveLength(2);
+        // Nothing is cut in a small project, and nothing is said about the flag.
+        expect((await run(copyOfTestProject('html'), ['--dry-run'], { interactive: false })).output).not.toContain('--list-pages');
+    });
+
+    it('--list-pages prints every page of the plan and changes nothing', async () => {
+        const folder = manyLeftOut();
+        write(folder, 'login.html', '<!doctype html>\n<html>\n<body>\n</body>\n</html>\n');
+        write(folder, 'shop/package.json', JSON.stringify({ name: 'shop', dependencies: { vue: '3.5.0' } }));
+        write(folder, 'shop/index.html', '<!doctype html>\n<html>\n<body>\n</body>\n</html>\n');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--list-pages'], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).toContain('Would be changed (1):\n  index.html');
+        expect(outcome.output).toContain('Not changed, because the installer cannot add the line to them safely (35):\n  examples/example-01.html (more of the page follows its closing body tag)');
+        for (let index = 1; index <= 35; index += 1) expect(outcome.output).toContain(`  examples/example-${String(index).padStart(2, '0')}.html (`);
+        expect(outcome.output).toContain('Left alone, sign-in, payment and administrator pages (1):\n  login.html');
+        expect(outcome.output).toContain('Separate projects, not changed (1):\n  shop: a separate Vue app');
+        expect(outcome.output).not.toContain('and 5 more');
+        expect(outcome.output).not.toMatch(/^\+\+\+ b\//m);
+        expect(outcome.output.trimEnd().endsWith('Nothing was changed.')).toBe(true);
+        expect(outcome.questions).toEqual([]);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requests).toEqual([]);
+    });
+
+    it('--list-pages prints every file of a very large change too', async () => {
+        const folder = emptyTemporaryFolder();
+        for (let index = 1; index <= 25; index += 1) write(folder, `page-${String(index).padStart(2, '0')}.html`, '<!doctype html>\n<html>\n<body>\n</body>\n</html>\n');
+        const cut = await run(folder, ['--dry-run'], { interactive: false });
+        expect(cut.output).toContain(LIST_PAGES_HINT);
+        const outcome = await run(folder, ['--list-pages'], { interactive: false });
+        expect(outcome.output).toContain('Would be changed (25):\n  page-01.html');
+        expect(outcome.output).toContain('  page-25.html');
+    });
+});
+
+describe('a change of very many files', () => {
+    const MANY = 25;
+
+    /** A website of standalone Pug pages that share nothing; six of them share one partial, too few to carry the line. */
+    function standalonePages(): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ dependencies: { express: '^4.19.0', pug: '^3.0.0' } }));
+        write(folder, 'views/common/scripts.pug', 'script(src="/js/site.js")\n');
+        for (let index = 1; index <= 6; index += 1) write(folder, `views/shared-${index}.pug`, pugPage(`Shared ${index}`, ['include common/scripts']));
+        for (let index = 1; index <= MANY - 6; index += 1) write(folder, `views/alone-${String(index).padStart(2, '0')}.pug`, pugPage(`Alone ${index}`, []));
+        return folder;
+    }
+
+    it('is not shown whole and not offered as the usual yes: three diffs, the count, a better place, and a question whose answer is no', async () => {
+        const folder = standalonePages();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--no-wait'], { answers: [''] });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.questions).toEqual([`Change all ${MANY} files? (y/N) `]);
+        const plan = outcome.output.slice(0, outcome.output.indexOf(`Change all ${MANY} files?`));
+        expect(plan.match(/^\+\+\+ b\//gm)).toHaveLength(3);
+        expect(plan).toContain(`…and ${MANY - 3} more files, each with the same one line.`);
+        expect(plan).toContain('usually means that the pages share no layout');
+        expect(plan).toContain('views/common/scripts.pug, which 6 of your 25 pages include');
+        expect(plan).toContain(`${standIn.url}/docs/install/coding-assistant`);
+        expect(plan).not.toContain('Make this change?');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requests).toEqual([]);
+    });
+
+    it('is made on a yes, and the end names ten files and says where the rest can be seen', async () => {
+        const folder = standalonePages();
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        const after = snapshotOfFolder(folder);
+        expect(Object.keys(after).filter((file) => after[file].includes('cdn.ronza.ai/w/'))).toHaveLength(MANY);
+        const closing = outcome.output.slice(outcome.output.indexOf('Waiting for you to approve'));
+        expect(closing).toContain(`${MANY} files changed; the first 10: views/alone-01.pug, views/alone-02.pug`);
+        expect(closing).toContain('`git status` shows them all.');
+        // Never the whole list: no file after the tenth is named once the change is made.
+        expect(closing).not.toContain('views/alone-11.pug');
+        expect(closing).not.toContain('views/shared-6.pug');
+    });
+
+    it('with no terminal is made only with --allow-many-files; --yes alone is not enough', async () => {
+        const refused = standalonePages();
+        const before = snapshotOfFolder(refused);
+        const withYes = await run(refused, UNATTENDED, { interactive: false });
+        expect(withYes.exitCode).toBe(1);
+        expect(withYes.output).toContain('--allow-many-files');
+        expect(snapshotOfFolder(refused)).toEqual(before);
+        expect(standIn.requests).toEqual([]);
+
+        const allowed = standalonePages();
+        const outcome = await run(allowed, [...UNATTENDED, '--allow-many-files'], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        const after = snapshotOfFolder(allowed);
+        expect(Object.keys(after).filter((file) => after[file].includes('cdn.ronza.ai/w/'))).toHaveLength(MANY);
+    });
+
+    it('in a terminal, --yes does not answer it either, and --allow-many-files does', async () => {
+        const asked = await run(standalonePages(), ['--yes', '--no-wait'], { answers: ['n'] });
+        expect(asked.questions).toEqual([`Change all ${MANY} files? (y/N) `]);
+        expect(asked.exitCode).toBe(1);
+        const allowed = await run(standalonePages(), ['--yes', '--no-wait', '--allow-many-files'], { answers: [''] });
+        expect(allowed.questions.join('\n')).not.toContain('Change all');
+        expect(allowed.exitCode, allowed.output).toBe(0);
+    });
+
+    it('holds for plain HTML pages too, and a change of twenty files is still the usual question', async () => {
+        const page = '<!doctype html>\n<html>\n<body>\n<h1>Page</h1>\n</body>\n</html>\n';
+        const many = emptyTemporaryFolder();
+        for (let index = 1; index <= 21; index += 1) write(many, `page-${String(index).padStart(2, '0')}.html`, page);
+        const large = await run(many, ['--no-wait'], { answers: ['n'] });
+        expect(large.questions).toEqual(['Change all 21 files? (y/N) ']);
+        const twenty = emptyTemporaryFolder();
+        for (let index = 1; index <= 20; index += 1) write(twenty, `page-${String(index).padStart(2, '0')}.html`, page);
+        const usual = await run(twenty, ['--no-wait'], { answers: ['n'] });
+        expect(usual.questions).toEqual(['Make this change? (y/N) ']);
+        expect(usual.output.match(/^\+\+\+ b\//gm)).toHaveLength(20);
+    });
+});
+
+describe('a website that sends a Content Security Policy', () => {
+    const HELMET = 'const helmet = require(\'helmet\');\n\napp.use(helmet.contentSecurityPolicy({\n    directives: {\n        scriptSrc: ["\'self\'", "\'unsafe-inline\'", \'*.google-analytics.com\'],\n        frameSrc: ["\'self\'"],\n    },\n}));\n';
+    const warning = (where: string) => `This website sends a Content Security Policy (${where}). The agent is blocked until that policy allows two addresses: https://cdn.ronza.ai under script-src, and https://widget.ronza.ai under frame-src. The installer does not change the policy; add them there.`;
+    const HINT = 'If the agent does not appear, check the browser\'s console for a Content Security Policy message.';
+
+    it('Express with helmet: said in the plan before the yes, with the file and line, again at the end, and in the wait', async () => {
+        const folder = copyOfTestProject('express-pug');
+        write(folder, 'security.js', HELMET);
+        const outcome = await run(folder, [], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        const said = warning('security.js, line 3');
+        expect(outcome.output.split(said)).toHaveLength(3);
+        expect(outcome.output.indexOf(said)).toBeLessThan(outcome.output.indexOf('Make this change?'));
+        expect(outcome.output.lastIndexOf(said)).toBeGreaterThan(outcome.output.indexOf('What is left for you:'));
+        const lines = outcome.output.split('\n');
+        expect(lines[lines.indexOf('Start your website and open a page.') - 1]).toBe(HINT);
+        expect(readFileSync(path.join(folder, 'security.js'), 'utf8')).toBe(HELMET);
+    });
+
+    it('plain HTML with a meta tag, and a Next.js app with a headers file: the same warning, and the change is still made with --yes and no terminal', async () => {
+        const html = copyOfTestProject('html');
+        write(html, 'index.html', testProjectFile('html', 'index.html').replace('<title>', '<meta http-equiv="Content-Security-Policy" content="script-src \'self\'">\n        <title>'));
+        const htmlOutcome = await run(html, UNATTENDED, { interactive: false });
+        expect(htmlOutcome.exitCode, htmlOutcome.output).toBe(0);
+        expect(htmlOutcome.output.split(warning('index.html, line 6'))).toHaveLength(3);
+        expect(readFileSync(path.join(html, 'index.html'), 'utf8')).toContain(TEST_LINE);
+
+        const next = copyOfTestProject('nextjs');
+        write(next, 'vercel.json', '{\n  "headers": [{ "source": "/(.*)", "headers": [\n    { "key": "Content-Security-Policy", "value": "default-src \'self\'" }\n  ] }]\n}\n');
+        const nextOutcome = await run(next, UNATTENDED, { interactive: false });
+        expect(nextOutcome.exitCode, nextOutcome.output).toBe(0);
+        expect(nextOutcome.output.split(warning('vercel.json, line 3'))).toHaveLength(3);
+
+        const react = copyOfTestProject('react-vite');
+        write(react, 'public/_headers', '/*\n  Content-Security-Policy: script-src \'self\'\n');
+        const reactOutcome = await run(react, ['--dry-run'], { interactive: false });
+        expect(reactOutcome.output).toContain(warning('public/_headers, line 2'));
+    });
+
+    it('says "on some pages" when the header is set on one route only, and nothing when the policy restricts neither scripts nor frames', async () => {
+        const folder = copyOfTestProject('express-pug');
+        write(folder, 'routes/embed.js', 'router.get(\'/embed\', (request, response) => {\n    response.setHeader(\'Content-Security-Policy\', "script-src \'self\'");\n    response.render(\'embed\');\n});\n');
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.output).toContain('This website sends a Content Security Policy on some pages (routes/embed.js, line 2). The agent is blocked on those pages until that policy allows two addresses: https://cdn.ronza.ai under script-src, and https://widget.ronza.ai under frame-src. The installer does not change the policy; add them there.');
+        const ancestors = copyOfTestProject('express-pug');
+        write(ancestors, 'security.js', 'app.use((request, response, next) => {\n    response.setHeader(\'Content-Security-Policy\', "frame-ancestors \'none\'");\n    next();\n});\n');
+        expect((await run(ancestors, ['--dry-run'], { interactive: false })).output).not.toContain('Content Security Policy');
+    });
+
+    it('is not mentioned when the policy already allows the two addresses, or when there is none', async () => {
+        const allowed = copyOfTestProject('express-pug');
+        write(allowed, 'security.js', HELMET.replace('\'*.google-analytics.com\'', '\'*.google-analytics.com\', \'https://cdn.ronza.ai\'').replace('frameSrc: ["\'self\'"]', 'frameSrc: ["\'self\'", \'https://widget.ronza.ai\']'));
+        for (const folder of [allowed, copyOfTestProject('express-pug'), copyOfTestProject('astro')]) {
+            const outcome = await run(folder, ['--yes'], { interactive: false });
+            expect(outcome.exitCode, outcome.output).toBe(0);
+            expect(outcome.output).not.toContain('Content Security Policy');
+        }
     });
 });

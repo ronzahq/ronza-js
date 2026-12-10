@@ -8,6 +8,12 @@ export interface RunOptions {
     readonly dryRun: boolean;
     readonly yes: boolean;
     readonly ignoreGitChanges: boolean;
+    /** A change of more than 20 files is made without its own question. */
+    readonly allowManyFiles: boolean;
+    /** Sign-in, payment and administrator pages are part of the plan like any other page. */
+    readonly includeSensitivePages: boolean;
+    /** Print every page of the plan (changed, left out, separate projects) and change nothing. */
+    readonly listPages: boolean;
     readonly wait: boolean;
     readonly packageInstall: boolean;
 }
@@ -28,6 +34,11 @@ Usage: npx @ronza.ai/install [options]
   --dry-run               show the change and stop; needs no sign-in
   --yes                   make the change without asking
   --ignore-git-changes    go on when the project has uncommitted changes
+  --allow-many-files      make a change of more than 20 files without asking about it
+  --include-sensitive-pages
+                          also change sign-in, payment and administrator pages,
+                          which are left alone and named without it
+  --list-pages            print every page of the plan and stop; changes nothing
   --no-wait               do not wait for the agent to load on your website
   --no-package-install    print the package manager's command instead of running it
   --version               print the version
@@ -44,6 +55,9 @@ const SWITCHES: Record<string, keyof RunOptions> = {
     '--dry-run': 'dryRun',
     '--yes': 'yes',
     '--ignore-git-changes': 'ignoreGitChanges',
+    '--allow-many-files': 'allowManyFiles',
+    '--include-sensitive-pages': 'includeSensitivePages',
+    '--list-pages': 'listPages',
 };
 const OFF_SWITCHES: Record<string, keyof RunOptions> = {
     '--no-wait': 'wait',
@@ -53,7 +67,8 @@ const OPTIONS_WITH_A_VALUE = new Set(['--dir', '--framework', '--channel']);
 
 export function parseArguments(argv: readonly string[]): ParsedArguments {
     const options: { -readonly [Key in keyof RunOptions]: RunOptions[Key] } = {
-        dir: null, framework: null, channel: null, dryRun: false, yes: false, ignoreGitChanges: false, wait: true, packageInstall: true,
+        dir: null, framework: null, channel: null, dryRun: false, yes: false, ignoreGitChanges: false, allowManyFiles: false, includeSensitivePages: false, listPages: false,
+        wait: true, packageInstall: true,
     };
     for (let index = 0; index < argv.length; index += 1) {
         const argument = argv[index];

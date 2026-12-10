@@ -101,3 +101,57 @@ export function addScriptToPugBody(source: string, scriptLine: string): PugBodyR
     const insertAt = (lastChildLine ?? body).end;
     return { ok: true, text: source.slice(0, insertAt) + lineEndingOf(source) + childIndentation + scriptLine + source.slice(insertAt) };
 }
+
+/** The direct children of the template's one body: the lines one step below it, not what is nested in them. */
+function childrenOfBody(lines: readonly PugLine[]): PugLine[] {
+    const bodies = bodyLines(lines);
+    if (bodies.length !== 1 || !BODY_TAG_ALONE.test(lines[bodies[0]].content)) return [];
+    const body = lines[bodies[0]];
+    const block: PugLine[] = [];
+    for (const line of lines.slice(bodies[0] + 1)) {
+        if (line.content === '') continue;
+        if (line.indentation.length <= body.indentation.length) break;
+        block.push(line);
+    }
+    const childIndentation = block[0]?.indentation.length;
+    return block.filter((line) => line.indentation.length === childIndentation && !line.insideText);
+}
+
+/**
+ * The partials a page includes at the end of its body, as written (`../common/scripts`): the `include` lines among
+ * the last children of body, where pages keep the scripts they share. Scripts and comments may stand among them
+ * and after them; the first other element, read from the end, is where the page's content begins.
+ */
+export function includesAtTheEndOfBody(source: string): string[] {
+    const included: string[] = [];
+    for (const child of childrenOfBody(linesOf(source)).reverse()) {
+        const include = /^include\s+(\S.*)$/.exec(child.content);
+        if (include) included.unshift(include[1].trim());
+        else if (!/^script(?![\w-])/.test(child.content) && !COMMENT_LINE.test(child.content)) break;
+    }
+    return included;
+}
+
+export type PugPartialResult =
+    | { readonly ok: true; readonly text: string }
+    | { readonly ok: false; readonly reason: 'empty' | 'ends-inside-a-block' };
+
+/**
+ * The script as the last line of a partial: a line of its own at the partial's own level, after everything that is
+ * there. A partial has no body, so every page that includes it gets the script where the include stands. Refused
+ * when the partial ends inside something unfinished, where a new line would be read as part of it or cut it short:
+ * a block of plain text (`script.` and its lines), a line of piped text, or a tag whose attributes are not closed.
+ */
+export function appendToPugPartial(source: string, scriptLine: string): PugPartialResult {
+    const lines = linesOf(source).filter((line) => line.content !== '');
+    const last = lines[lines.length - 1];
+    if (!last) return { ok: false, reason: 'empty' };
+    const nodes = lines.filter((line) => !line.insideText);
+    const level = nodes.reduce((shallowest, line) => (line.indentation.length < shallowest.length ? line.indentation : shallowest), nodes[0]?.indentation ?? '');
+    // The last node at the partial's own level, with everything nested in it.
+    const lastNodeAt = lines.map((line) => !line.insideText && line.indentation === level).lastIndexOf(true);
+    const lastNode = lines.slice(Math.max(lastNodeAt, 0)).map((line) => line.content).join('\n');
+    const unclosed = (lastNode.match(/\(/g) ?? []).length > (lastNode.match(/\)/g) ?? []).length;
+    if (last.insideText || last.content.startsWith('|') || unclosed) return { ok: false, reason: 'ends-inside-a-block' };
+    return { ok: true, text: source.slice(0, last.end) + lineEndingOf(source) + level + scriptLine + source.slice(last.end) };
+}

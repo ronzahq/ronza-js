@@ -1,0 +1,133 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { findContentSecurityPolicy } from './csp.ts';
+import { copyOfTestProject, emptyTemporaryFolder, removeTemporaryFolders } from './test-support.ts';
+
+afterAll(removeTemporaryFolders);
+
+function projectWith(files: Record<string, string>): string {
+    const folder = emptyTemporaryFolder();
+    for (const [relativePath, content] of Object.entries(files)) {
+        mkdirSync(path.dirname(path.join(folder, relativePath)), { recursive: true });
+        writeFileSync(path.join(folder, relativePath), content);
+    }
+    return folder;
+}
+
+const HELMET = [
+    'const express = require(\'express\');',
+    'const helmet = require(\'helmet\');',
+    'const app = express();',
+    '',
+    'app.use(helmet.contentSecurityPolicy({',
+    '    directives: {',
+    '        defaultSrc: ["\'self\'"],',
+    '        scriptSrc: ["\'self\'", "\'unsafe-inline\'", \'*.google-analytics.com\'],',
+    '        frameSrc: ["\'self\'", \'https://www.youtube.com\'],',
+    '    },',
+    '}));',
+    '',
+].join('\n');
+
+describe('a Content Security Policy in the project', () => {
+    it('is found in a server that sets one with helmet, with its file and line', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': HELMET }))).toEqual({ file: 'app.js', line: 5 });
+        expect(findContentSecurityPolicy(projectWith({ 'src/server/security.ts': 'export const policy = {\n    scriptSrc: ["\'self\'"],\n};\n' }))).toEqual({ file: 'src/server/security.ts', line: 2 });
+        // helmet() with no options sends a policy of its own, unless it is told not to.
+        expect(findContentSecurityPolicy(projectWith({ 'server.js': 'const helmet = require("helmet");\napp.use(helmet());\n' }))).toEqual({ file: 'server.js', line: 2 });
+        expect(findContentSecurityPolicy(projectWith({ 'server.js': 'const helmet = require("helmet");\napp.use(helmet({ contentSecurityPolicy: false }));\n' }))).toBeNull();
+    });
+
+    it('is found in a meta tag of a page or a template', () => {
+        const meta = '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'">';
+        expect(findContentSecurityPolicy(projectWith({ 'index.html': `<!doctype html>\n<html>\n<head>\n${meta}\n</head>\n<body></body>\n</html>\n` }))).toEqual({ file: 'index.html', line: 4 });
+        expect(findContentSecurityPolicy(projectWith({ 'views/layout.pug': 'html\n  head\n    meta(http-equiv="Content-Security-Policy" content="script-src \'self\'")\n  body\n' }))).toEqual({ file: 'views/layout.pug', line: 3 });
+        expect(findContentSecurityPolicy(projectWith({ 'src/layouts/Base.astro': `---\n---\n<html>\n<head>\n${meta}\n</head>\n<body><slot /></body>\n</html>\n` }))).toEqual({ file: 'src/layouts/Base.astro', line: 5 });
+    });
+
+    it('is found in the headers a host or a server is told to send', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'public/_headers': '/*\n  X-Frame-Options: DENY\n  Content-Security-Policy: default-src \'self\'\n' }))).toEqual({ file: 'public/_headers', line: 3 });
+        expect(findContentSecurityPolicy(projectWith({ 'netlify.toml': '[[headers]]\n  for = "/*"\n  [headers.values]\n    Content-Security-Policy = "script-src \'self\'"\n' }))).toEqual({ file: 'netlify.toml', line: 4 });
+        expect(findContentSecurityPolicy(projectWith({ 'vercel.json': '{\n  "headers": [{ "source": "/(.*)", "headers": [\n    { "key": "Content-Security-Policy", "value": "script-src \'self\'" }\n  ] }]\n}\n' }))).toEqual({ file: 'vercel.json', line: 3 });
+        expect(findContentSecurityPolicy(projectWith({ 'deploy/nginx.conf': 'server {\n    add_header Content-Security-Policy "script-src \'self\'";\n}\n' }))).toEqual({ file: 'deploy/nginx.conf', line: 2 });
+        expect(findContentSecurityPolicy(projectWith({ 'next.config.js': 'module.exports = {\n  async headers() {\n    return [{ source: "/(.*)", headers: [{ key: "Content-Security-Policy", value: "script-src \'self\'" }] }];\n  },\n};\n' }))).toEqual({ file: 'next.config.js', line: 3 });
+    });
+
+    it('is nothing to say when it already allows the two addresses of the agent', () => {
+        const allowed = HELMET.replace('\'*.google-analytics.com\'', '\'*.google-analytics.com\', \'https://cdn.ronza.ai\'').replace('\'https://www.youtube.com\'', '\'https://www.youtube.com\', \'https://widget.ronza.ai\'');
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': allowed }))).toBeNull();
+        // One of the two is not enough.
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': HELMET.replace('\'*.google-analytics.com\'', '\'https://cdn.ronza.ai\'') }))).toEqual({ file: 'app.js', line: 5 });
+    });
+
+    it('is not looked for in node_modules, build output or tests, and is not found where there is none', () => {
+        expect(findContentSecurityPolicy(projectWith({
+            'node_modules/helmet/index.js': HELMET,
+            'dist/server.js': HELMET,
+            'test/security.test.js': HELMET,
+            'tests/app.js': HELMET,
+            '__tests__/app.js': HELMET,
+            'src/app.test.js': HELMET,
+            'src/app.spec.ts': HELMET,
+            'README.md': 'Set a Content-Security-Policy with script-src.\n',
+            'app.js': 'const express = require("express");\n',
+        }))).toBeNull();
+        for (const project of ['html', 'react-vite', 'nextjs', 'astro', 'express-pug']) expect(findContentSecurityPolicy(copyOfTestProject(project)), project).toBeNull();
+    });
+
+    it('names the nearest file first when several hold one', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'lib/deep/headers.js': HELMET, 'app.js': HELMET }))).toEqual({ file: 'app.js', line: 5 });
+    });
+});
+
+describe('a Content Security Policy, where real projects keep it', () => {
+    it('is found in the settings of a Next.js app: a constant with the policy text, or the headers function', () => {
+        const config = 'const ContentSecurityPolicy = "default-src \'self\'; script-src \'self\' \'unsafe-inline\' giscus.app; frame-src giscus.app";\n\nmodule.exports = {\n  async headers() {\n    return [{ source: "/(.*)", headers: [{ key: "Content-Security-Policy", value: ContentSecurityPolicy }] }];\n  },\n};\n';
+        for (const name of ['next.config.js', 'next.config.mjs', 'next.config.ts']) expect(findContentSecurityPolicy(projectWith({ [name]: config })), name).toEqual({ file: name, line: 1 });
+    });
+
+    it('is found in a Next.js middleware that sets the header, with a nonce or without', () => {
+        const middleware = [
+            'import { NextResponse } from \'next/server\';',
+            '',
+            'export function middleware(request) {',
+            '    const nonce = Buffer.from(crypto.randomUUID()).toString(\'base64\');',
+            '    const policy = `default-src \'self\'; script-src \'self\' \'nonce-${nonce}\' \'strict-dynamic\';`;',
+            '    const response = NextResponse.next();',
+            '    response.headers.set(\'Content-Security-Policy\', policy);',
+            '    return response;',
+            '}',
+            '',
+        ].join('\n');
+        expect(findContentSecurityPolicy(projectWith({ 'middleware.ts': middleware }))).toEqual({ file: 'middleware.ts', line: 5 });
+        expect(findContentSecurityPolicy(projectWith({ 'src/middleware.js': middleware }))).toEqual({ file: 'src/middleware.js', line: 5 });
+    });
+
+    it('is found when helmet is set up in a file other than the app\'s own', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': 'require("./config/express")(app);\n', 'config/express.js': HELMET }))).toEqual({ file: 'config/express.js', line: 5 });
+        expect(findContentSecurityPolicy(projectWith({ 'lib/csp.js': 'module.exports = {\n    directives: {\n        defaultSrc: ["\'self\'"],\n    },\n};\n' }))).toEqual({ file: 'lib/csp.js', line: 3 });
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': 'app.use(helmet({ contentSecurityPolicy: { directives: { scriptSrc: ["\'self\'"], frameSrc: ["\'self\'"] } } }));\n' }))).toEqual({ file: 'app.js', line: 1 });
+    });
+
+    it('says so when the header is set on one route only', () => {
+        const route = 'router.get(\'/embed\', (request, response) => {\n    response.setHeader(\'Content-Security-Policy\', "script-src \'self\'");\n    response.render(\'embed\');\n});\n';
+        expect(findContentSecurityPolicy(projectWith({ 'routes/embed.js': route }))).toEqual({ file: 'routes/embed.js', line: 2, somePages: true });
+        const everywhere = 'app.use((request, response, next) => {\n    response.setHeader(\'Content-Security-Policy\', "script-src \'self\'");\n    next();\n});\n';
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': everywhere }))).toEqual({ file: 'app.js', line: 2 });
+    });
+
+    it('is found in an .htaccess file', () => {
+        expect(findContentSecurityPolicy(projectWith({ '.htaccess': 'Header set X-Frame-Options "DENY"\nHeader set Content-Security-Policy "default-src \'self\'"\n', 'index.html': '<body></body>' }))).toEqual({ file: '.htaccess', line: 2 });
+    });
+
+    it('is nothing to warn about when it restricts neither scripts nor frames', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': 'app.use((request, response, next) => {\n    response.setHeader(\'Content-Security-Policy\', "frame-ancestors \'none\'");\n    next();\n});\n' }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'public/_headers': '/*\n  Content-Security-Policy: frame-ancestors \'self\'; upgrade-insecure-requests\n' }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'index.html': '<html><head><meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests"></head><body></body></html>\n' }))).toBeNull();
+        // helmet adds its own defaults to the directives it is given, unless it is told not to.
+        const onlyAncestors = (more: string) => `app.use(helmet.contentSecurityPolicy({\n    ${more}directives: { frameAncestors: ["'none'"] },\n}));\n`;
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': onlyAncestors('useDefaults: false,\n    ') }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': onlyAncestors('') }))).toEqual({ file: 'app.js', line: 1 });
+    });
+});

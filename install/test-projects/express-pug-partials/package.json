@@ -1,0 +1,15 @@
+{
+    "name": "ronza-install-test-express-pug-partials",
+    "version": "0.0.0",
+    "private": true,
+    "description": "An Express website with Pug templates and no layout: every page has its own html and body, and most pages share a partial of scripts. Without the Ronza agent: the installer's test project for a website of that shape.",
+    "license": "MIT",
+    "type": "module",
+    "scripts": {
+        "start": "node server.js"
+    },
+    "dependencies": {
+        "express": "5.2.1",
+        "pug": "3.0.4"
+    }
+}
