@@ -1172,7 +1172,7 @@ describe('a shared file that holds a sign-in form in a file it includes', () => 
         expect(plan.formsInSharedFiles).toEqual([{ file: LARGE_PUG_PROJECT.mainPartial, kind: 'partial', why: 'it has a one-time-code field', form: 'a one-time code form', heldIn: 'views/common/v3/code_box.pug' }]);
     });
 
-    it('Astro: a layout holds the form of a component it imports, one or two files away, and no further', () => {
+    it('Astro: a layout holds the form of a component it imports, up to four files away, and no further', () => {
         const folder = emptyTemporaryFolder();
         write(folder, 'src/layouts/Site.astro', '---\nimport Header from \'../components/Header.astro\';\n---\n<html>\n    <body>\n        <Header />\n        <slot />\n    </body>\n</html>\n');
         write(folder, 'src/components/Header.astro', '---\nimport LoginBox from \'./LoginBox.tsx\';\n---\n<header><LoginBox client:load /></header>\n');
@@ -1183,9 +1183,14 @@ describe('a shared file that holds a sign-in form in a file it includes', () => 
         expect(plan.changes.map((change) => change.path)).toEqual(['src/layouts/Site.astro']);
         expect(plan.formsInSharedFiles).toEqual([{ file: 'src/layouts/Site.astro', kind: 'layout', why: 'it has a password field', form: 'a sign-in form', heldIn: 'src/components/LoginBox.tsx' }]);
 
-        // Three files away is not looked at.
+        // Four files away is looked at; five is not.
         write(folder, 'src/components/LoginBox.tsx', 'import { Fields } from \'./Fields\';\n\nexport default function LoginBox() {\n    return <form><Fields /></form>;\n}\n');
-        write(folder, 'src/components/Fields.tsx', 'export function Fields() {\n    return <input type="password" name="password" />;\n}\n');
+        write(folder, 'src/components/Fields.tsx', 'import { Secret } from \'./Secret\';\n\nexport function Fields() {\n    return <Secret />;\n}\n');
+        write(folder, 'src/components/Secret.tsx', 'export function Secret() {\n    return <input type="password" name="password" />;\n}\n');
+        const near = planRule('astro', folder, values());
+        expect(near.kind === 'changes' ? near.formsInSharedFiles : 'x').toEqual([{ file: 'src/layouts/Site.astro', kind: 'layout', why: 'it has a password field', form: 'a sign-in form', heldIn: 'src/components/Secret.tsx' }]);
+        write(folder, 'src/components/Secret.tsx', 'import { Field } from \'./Field\';\n\nexport function Secret() {\n    return <Field />;\n}\n');
+        write(folder, 'src/components/Field.tsx', 'export function Field() {\n    return <input type="password" name="password" />;\n}\n');
         const far = planRule('astro', folder, values());
         expect(far.kind === 'changes' ? far.formsInSharedFiles : 'x').toBeUndefined();
     });
@@ -1259,5 +1264,188 @@ describe('a Next.js app with more than one root layout', () => {
         expect(both.sensitiveScreens).toEqual(['app/(admin)/admin/page.tsx']);
         const whole = planRule('nextjs', copyOfTestProject('nextjs'), values());
         expect(whole.kind === 'changes' ? whole.partsOfTheApp : 'x').toBeUndefined();
+    });
+});
+
+describe('the components a Next.js root layout renders, followed by their names', () => {
+    const LOGIN_BOX = 'export function LoginBox() {\n    return (\n        <form action="/login" method="post">\n            <input type="email" name="email" />\n            <input type="password" name="password" />\n        </form>\n    );\n}\n';
+    const HEADER_WITH_A_FORM = 'export function SiteHeader() {\n    return (\n        <header>\n            <form action="/login" method="post">\n                <input type="password" name="password" />\n            </form>\n        </header>\n    );\n}\n';
+    const FORM_IN_THE_HEADER = [{ file: 'app/layout.tsx', kind: 'layout', why: 'it has a password field', form: 'a sign-in form', heldIn: 'components/site-header.tsx' }];
+
+    function appWhoseLayoutImports(importLine: string, element: string = '<SiteHeader />'): string {
+        const folder = copyOfTestProject('nextjs');
+        write(folder, 'app/layout.tsx', `${importLine}\n${testProjectFile('nextjs', 'app/layout.tsx').replace('{children}', `${element}\n                {children}`)}`);
+        return folder;
+    }
+
+    function formsOf(folder: string): unknown {
+        const plan = planRule('nextjs', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        return plan.formsInSharedFiles;
+    }
+
+    it('through a folder\'s index file that passes the name on, by name or all at once', () => {
+        for (const index of ['export { SiteHeader } from \'./site-header\';\n', 'export * from \'./footer\';\nexport * from \'./site-header\';\n', 'import { SiteHeader } from \'./site-header\';\n\nexport { SiteHeader };\n', 'export { SiteHeader as Header } from \'./site-header\';\n']) {
+            const renamed = index.includes(' as Header');
+            const folder = appWhoseLayoutImports(`import { ${renamed ? 'Header' : 'SiteHeader'} } from '@/components';`, renamed ? '<Header />' : '<SiteHeader />');
+            write(folder, 'components/index.ts', index);
+            write(folder, 'components/footer.tsx', 'export function Footer() {\n    return <footer />;\n}\n');
+            write(folder, 'components/site-header.tsx', HEADER_WITH_A_FORM);
+            expect(formsOf(folder), index).toEqual(FORM_IN_THE_HEADER);
+        }
+        // A default export passed on under a name.
+        const folder = appWhoseLayoutImports('import { SiteHeader } from \'../components\';');
+        write(folder, 'components/index.ts', 'export { default as SiteHeader } from \'./site-header\';\n');
+        write(folder, 'components/site-header.tsx', HEADER_WITH_A_FORM.replace('export function', 'export default function'));
+        expect(formsOf(folder)).toEqual(FORM_IN_THE_HEADER);
+    });
+
+    it('from the base folder and the paths that tsconfig.json or jsconfig.json give', () => {
+        const fromBase = appWhoseLayoutImports('import { SiteHeader } from \'components/site-header\';');
+        write(fromBase, 'tsconfig.json', '{\n  // Imports are read from the project\'s folder.\n  "compilerOptions": { "baseUrl": ".", "strict": true, },\n}\n');
+        write(fromBase, 'components/site-header.tsx', HEADER_WITH_A_FORM);
+        expect(formsOf(fromBase)).toEqual(FORM_IN_THE_HEADER);
+
+        const byPath = appWhoseLayoutImports('import { SiteHeader } from \'#ui/site-header\';');
+        write(byPath, 'tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '#ui/*': ['./source/ui/*'], '#ui': ['./source/ui/index.ts'] } } }));
+        write(byPath, 'source/ui/site-header.tsx', HEADER_WITH_A_FORM);
+        expect(formsOf(byPath)).toEqual([{ ...FORM_IN_THE_HEADER[0], heldIn: 'source/ui/site-header.tsx' }]);
+
+        const javascript = copyOfTestProject('nextjs');
+        rmSync(path.join(javascript, 'tsconfig.json'));
+        write(javascript, 'jsconfig.json', JSON.stringify({ compilerOptions: { baseUrl: 'lib' } }));
+        write(javascript, 'app/layout.tsx', `import { SiteHeader } from 'ui/site-header';\n${testProjectFile('nextjs', 'app/layout.tsx').replace('{children}', '<SiteHeader />\n                {children}')}`);
+        write(javascript, 'lib/ui/site-header.jsx', HEADER_WITH_A_FORM);
+        expect(formsOf(javascript)).toEqual([{ ...FORM_IN_THE_HEADER[0], heldIn: 'lib/ui/site-header.jsx' }]);
+        // A package is not a file of the project, with a base folder or without.
+        const plain = appWhoseLayoutImports('import { SiteHeader } from \'site-header\';');
+        write(plain, 'tsconfig.json', JSON.stringify({ compilerOptions: { baseUrl: '.' } }));
+        expect(formsOf(plain)).toBeUndefined();
+    });
+
+    it('four imports deep, and no further; files that import each other do not hang it', () => {
+        const chain = (length: number) => {
+            const folder = appWhoseLayoutImports('import { Part1 } from \'@/components/part-1\';', '<Part1 />');
+            for (let index = 1; index < length; index += 1) {
+                // Every part but the first imports the first one back.
+                const back = index === 1 ? '' : 'import { Part1 } from \'./part-1\';\n';
+                write(folder, `components/part-${index}.tsx`, `import { Part${index + 1} } from './part-${index + 1}';\n${back}\nexport function Part${index}() {\n    return <div><Part${index + 1} />${index === 1 ? '' : '<Part1 />'}</div>;\n}\n`);
+            }
+            write(folder, `components/part-${length}.tsx`, LOGIN_BOX.replace('LoginBox', `Part${length}`));
+            return folder;
+        };
+        expect(formsOf(chain(3))).toEqual([{ ...FORM_IN_THE_HEADER[0], heldIn: 'components/part-3.tsx' }]);
+        expect(formsOf(chain(4))).toEqual([{ ...FORM_IN_THE_HEADER[0], heldIn: 'components/part-4.tsx' }]);
+        expect(formsOf(chain(5))).toBeUndefined();
+    });
+
+    it('reads at most 200 files for it, nearest first', () => {
+        const wide = (formIn: number) => {
+            const names = [...Array(230).keys()].map((index) => `Part${index}`);
+            const folder = appWhoseLayoutImports(names.map((name) => `import { ${name} } from '@/components/${name}';`).join('\n'), names.map((name) => `<${name} />`).join(''));
+            for (const [index, name] of names.entries()) write(folder, `components/${name}.tsx`, index === formIn ? LOGIN_BOX.replace('LoginBox', name) : `export function ${name}() {\n    return <div />;\n}\n`);
+            return folder;
+        };
+        expect(formsOf(wide(150))).toEqual([{ ...FORM_IN_THE_HEADER[0], heldIn: 'components/Part150.tsx' }]);
+        expect(formsOf(wide(225))).toBeUndefined();
+    });
+
+    it('only what the imported name renders counts: another export of the same file does not', () => {
+        const AUTH = [
+            '\'use client\';',
+            '',
+            'import { createContext, useState } from \'react\';',
+            '',
+            'export const AuthContext = createContext<{ user: string | null }>({ user: null });',
+            '',
+            'export function AuthProvider({ children }: { children: React.ReactNode }) {',
+            '    const [user] = useState<string | null>(null);',
+            '    return <AuthContext.Provider value={{ user }}>{children}</AuthContext.Provider>;',
+            '}',
+            '',
+            'export function LoginForm() {',
+            '    return <form><input type="password" name="password" /></form>;',
+            '}',
+            '',
+        ].join('\n');
+        const folder = appWhoseLayoutImports('import { AuthProvider } from \'@/components/auth\';', '<AuthProvider />');
+        write(folder, 'components/auth.tsx', AUTH);
+        write(folder, 'app/login/page.tsx', 'import { LoginForm } from \'@/components/auth\';\n\nexport default function Login() {\n    return <LoginForm />;\n}\n');
+        expect(formsOf(folder)).toBeUndefined();
+        // The same file, when what the layout renders shows the form: a component of the same file, or the name itself.
+        write(folder, 'components/auth.tsx', AUTH.replace('{children}</AuthContext.Provider>', '<LoginForm />{children}</AuthContext.Provider>'));
+        expect(formsOf(folder)).toEqual([{ ...FORM_IN_THE_HEADER[0], heldIn: 'components/auth.tsx' }]);
+        const direct = appWhoseLayoutImports('import { LoginForm } from \'@/components/auth\';', '<LoginForm />');
+        write(direct, 'components/auth.tsx', AUTH);
+        expect(formsOf(direct)).toEqual([{ ...FORM_IN_THE_HEADER[0], heldIn: 'components/auth.tsx' }]);
+        // A name the layout imports and never uses shows nothing.
+        const unused = appWhoseLayoutImports('import { LoginForm, AuthProvider } from \'@/components/auth\';', '<AuthProvider />');
+        write(unused, 'components/auth.tsx', AUTH);
+        expect(formsOf(unused)).toBeUndefined();
+    });
+
+    it('a file that cannot be read as code is taken whole, which is the cautious reading', () => {
+        const folder = appWhoseLayoutImports('import { AuthProvider } from \'@/components/auth\';', '<AuthProvider />');
+        write(folder, 'components/auth.tsx', 'export function AuthProvider({ children }) {\n    return <>{children}</>;\n}\n\nexport function LoginForm() {\n    return <form><input type="password" name="password" /></form>;\n}\n\nexport function Broken( {\n');
+        expect(formsOf(folder)).toEqual([{ ...FORM_IN_THE_HEADER[0], heldIn: 'components/auth.tsx' }]);
+    });
+});
+
+describe('a form in a Pug mixin', () => {
+    const FORMS = 'mixin loginForm()\n  form(action="/login", method="post")\n    input(type="email", name="email")\n    input(type="password", name="password")\n    button Log in\n\nmixin searchForm()\n  form(action="/search")\n    input(type="search", name="q")\n';
+
+    function websiteWithMixins(layout: string): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', dependencies: { express: '^4.19.0', pug: '^3.0.0' } }));
+        write(folder, 'views/layout.pug', layout);
+        write(folder, 'views/mixins/_forms.pug', FORMS);
+        for (const name of ['home', 'pricing', 'contact', 'blog', 'about']) write(folder, `views/${name}.pug`, `extends layout\n\nblock content\n  h1 ${name}\n`);
+        write(folder, 'views/login.pug', 'extends layout\n\nblock content\n  h1 Log in\n  +loginForm()\n');
+        return folder;
+    }
+
+    function formsOf(folder: string): unknown {
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['views/layout.pug']);
+        return plan.formsInSharedFiles;
+    }
+
+    it('is on no page until the mixin is called: a layout that only includes the mixins holds no form', () => {
+        expect(formsOf(websiteWithMixins('include mixins/_forms\ndoctype html\nhtml\n  head\n    title Site\n  body\n    block content\n'))).toBeUndefined();
+        // Another mixin of the same file is called: still no sign-in form.
+        expect(formsOf(websiteWithMixins('include mixins/_forms\ndoctype html\nhtml\n  head\n    title Site\n  body\n    +searchForm()\n    block content\n'))).toBeUndefined();
+    });
+
+    it('is on every page when the layout calls the mixin, itself or in a file it includes, or through another mixin', () => {
+        const held = [{ file: 'views/layout.pug', kind: 'layout', why: 'it has a password field', form: 'a sign-in form', heldIn: 'views/mixins/_forms.pug' }];
+        expect(formsOf(websiteWithMixins('include mixins/_forms\ndoctype html\nhtml\n  head\n    title Site\n  body\n    header\n      +loginForm()\n    block content\n'))).toEqual(held);
+        const throughAHeader = websiteWithMixins('include mixins/_forms\ndoctype html\nhtml\n  head\n    title Site\n  body\n    include partials/header\n    block content\n');
+        write(throughAHeader, 'views/partials/header.pug', 'mixin userBox(user)\n  if user\n    p= user.name\n  else\n    +loginForm\n\nheader\n  a(href="/") Home\n  +userBox(user)\n');
+        expect(formsOf(throughAHeader)).toEqual(held);
+        // A mixin that calls it, and is itself never called, shows nothing.
+        write(throughAHeader, 'views/partials/header.pug', 'mixin userBox(user)\n  +loginForm\n\nheader\n  a(href="/") Home\n');
+        expect(formsOf(throughAHeader)).toBeUndefined();
+        // A field in the layout's own mixin, called in the layout.
+        const own = websiteWithMixins('mixin box()\n  input(type="password", name="password")\n\ndoctype html\nhtml\n  head\n    title Site\n  body\n    +box()\n    block content\n');
+        expect(formsOf(own)).toEqual([{ file: 'views/layout.pug', kind: 'layout', why: 'it has a password field', form: 'a sign-in form' }]);
+    });
+});
+
+describe('a component that a layout loads when it runs', () => {
+    const LOGIN_DIALOG = 'export default function LoginDialog() {\n    return <dialog><input type="password" name="password" /></dialog>;\n}\n';
+
+    function appWithADialog(loaded: string): unknown {
+        const folder = copyOfTestProject('nextjs');
+        write(folder, 'app/layout.tsx', `import dynamic from 'next/dynamic';\n\nconst LoginDialog = dynamic(() => ${loaded});\nconst place = './login';\n\n${testProjectFile('nextjs', 'app/layout.tsx').replace('{children}', '<LoginDialog />\n                {children}')}`);
+        write(folder, 'components/login-dialog.tsx', LOGIN_DIALOG);
+        const plan = planRule('nextjs', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        return plan.formsInSharedFiles;
+    }
+
+    it('is followed when its path is written out, and not when the path is built as the program runs', () => {
+        expect(appWithADialog('import(\'../components/login-dialog\')')).toEqual([{ file: 'app/layout.tsx', kind: 'layout', why: 'it has a password field', form: 'a sign-in form', heldIn: 'components/login-dialog.tsx' }]);
+        expect(appWithADialog('import(`../components/${place}-dialog`)')).toBeUndefined();
     });
 });

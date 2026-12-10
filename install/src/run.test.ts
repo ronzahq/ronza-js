@@ -2617,3 +2617,83 @@ describe('a Next.js app with more than one root layout', () => {
         expect(outcome.output).not.toContain('for the whole app');
     });
 });
+
+describe('a dry run of a change of more than 20 files', () => {
+    const PAGE = '<!doctype html>\n<html>\n<body>\n<h1>Page</h1>\n</body>\n</html>\n';
+
+    it('says in one line that a real run asks about it, and what --yes and no terminal do', async () => {
+        const folder = emptyTemporaryFolder();
+        for (let index = 1; index <= 25; index += 1) write(folder, `page-${index}.html`, PAGE);
+        const line = 'Without --dry-run this is asked first: "Change all 25 files?" --yes does not answer it; with no terminal nothing is changed unless --allow-many-files is given.';
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output.split('\n').filter((printed) => printed === line)).toHaveLength(1);
+        expect(outcome.output.trimEnd().split('\n').slice(-2)).toEqual([line, 'Dry run: nothing was changed.']);
+        // Nothing of the kind when the question would not be asked.
+        expect((await run(folder, ['--dry-run', '--allow-many-files'], { interactive: false })).output).not.toContain('Without --dry-run');
+        const small = emptyTemporaryFolder();
+        for (let index = 1; index <= 20; index += 1) write(small, `page-${index}.html`, PAGE);
+        expect((await run(small, ['--dry-run'], { interactive: false })).output).not.toContain('Without --dry-run');
+    });
+});
+
+describe('a sign-in form on every page, or not, of a Next.js app and a Pug website', () => {
+    const HEADER = 'export function SiteHeader() {\n    return (\n        <header>\n            <form action="/login" method="post">\n                <input type="password" name="password" />\n            </form>\n        </header>\n    );\n}\n';
+
+    function appWhoseLayoutImports(importLine: string, element: string): string {
+        const folder = copyOfTestProject('nextjs');
+        write(folder, 'app/layout.tsx', `${importLine}\n${testProjectFile('nextjs', 'app/layout.tsx').replace('{children}', `${element}\n                {children}`)}`);
+        return folder;
+    }
+
+    it('is said and asked about when the header comes through a folder\'s index file', async () => {
+        const folder = appWhoseLayoutImports('import { SiteHeader } from \'@/components\';', '<SiteHeader />');
+        write(folder, 'components/index.ts', 'export { SiteHeader } from \'./site-header\';\n');
+        write(folder, 'components/site-header.tsx', HEADER);
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('Every page of this website has a sign-in form, in components/site-header.tsx (it has a password field), which app/layout.tsx uses. The line goes into app/layout.tsx, so the agent will be on pages that show that form.');
+        expect(outcome.output.trimEnd().split('\n').pop()).toBe('Run again with --include-sensitive-pages to add it.');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+    });
+
+    it('does not stop an install with nobody to ask when the layout only renders a provider from a file that also holds a login form', async () => {
+        const folder = appWhoseLayoutImports('import { AuthProvider } from \'@/components/auth\';', '<AuthProvider />');
+        write(folder, 'components/auth.tsx', 'export function AuthProvider({ children }: { children?: React.ReactNode }) {\n    return <>{children}</>;\n}\n\nexport function LoginForm() {\n    return <form><input type="password" name="password" /></form>;\n}\n');
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).not.toContain('sign-in form');
+        expect(readFileSync(path.join(folder, 'app/layout.tsx'), 'utf8')).toContain('<RonzaChat />');
+    });
+
+    it('does not stop an install with nobody to ask when a Pug layout includes mixins that are not called in it', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', dependencies: { express: '^4.19.0', pug: '^3.0.0' } }));
+        write(folder, 'views/layout.pug', 'include mixins/_forms\ndoctype html\nhtml\n  head\n    title Site\n  body\n    block content\n');
+        write(folder, 'views/mixins/_forms.pug', 'mixin loginForm()\n  form(action="/login", method="post")\n    input(type="password", name="password")\n');
+        for (const name of ['home', 'pricing', 'contact', 'blog', 'about']) write(folder, `views/${name}.pug`, `extends layout\n\nblock content\n  h1 ${name}\n`);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).not.toContain('sign-in form');
+        expect(readFileSync(path.join(folder, 'views/layout.pug'), 'utf8')).toContain('cdn.ronza.ai/w/');
+    });
+});
+
+describe('an Astro site that writes its own Content Security Policy', () => {
+    it('is told before the change what Astro\'s settings have to allow, and the settings are not changed', async () => {
+        const folder = copyOfTestProject('astro');
+        const config = 'import { defineConfig } from \'astro/config\';\n\nexport default defineConfig({\n    experimental: {\n        csp: true,\n    },\n});\n';
+        write(folder, 'astro.config.mjs', config);
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        const said = 'Astro writes a Content Security Policy into every page of this website (astro.config.mjs, line 5). The agent\'s script is blocked until the settings allow its address: Astro\'s documentation says to list it under scriptDirective.resources, with \'self\' beside it, as in csp: { scriptDirective: { resources: ["\'self\'", "https://cdn.ronza.ai"] } }. The installer does not change the settings; add it there.';
+        expect(outcome.output).toContain(said);
+        expect(outcome.output.indexOf(said)).toBeLessThan(outcome.output.indexOf('The change ('));
+        expect(outcome.output).not.toContain('This website sends a Content Security Policy');
+        expect(readFileSync(path.join(folder, 'astro.config.mjs'), 'utf8')).toBe(config);
+        // With frames restricted too, the frame's address is named as well.
+        write(folder, 'astro.config.mjs', config.replace('csp: true', 'csp: { directives: ["default-src \'self\'"] }'));
+        const frames = await run(folder, ['--dry-run'], { interactive: false });
+        expect(frames.output).toContain('The installer does not change the settings; add it there. These settings restrict frames too: allow https://widget.ronza.ai under frame-src in directives.');
+    });
+});

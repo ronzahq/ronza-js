@@ -13,6 +13,12 @@ export interface PolicyFound {
     readonly line: number;
     /** Set when the policy is sent by one route of a server and not by all of it. */
     readonly somePages?: true;
+    /**
+     * Set when the policy is the one Astro writes into every page itself (`csp` in its settings), which is allowed
+     * in those settings and not in a header: what the settings still have to allow, the script's address, the
+     * frame's, or both.
+     */
+    readonly astro?: { readonly script: boolean; readonly frames: boolean };
 }
 
 /** The two addresses a policy has to allow: the script, and the chat's frame. */
@@ -35,7 +41,8 @@ const TEST_FOLDERS = new Set(['test', 'tests', '__tests__', '__mocks__', 'spec',
  * a header's name in an article) says nothing about what the website sends. The ways a policy is set:
  *
  *   - a header named Content-Security-Policy handed to a call (`setHeader`, `res.set`, `res.header`,
- *     `headers.set`, `writeHead`, PHP's `header`);
+ *     `headers.set`, `writeHead`, PHP's `header`), by its name or by a constant of the same file that holds the
+ *     name (`const POLICY_HEADER = 'Content-Security-Policy'`, then `setHeader(POLICY_HEADER, policy)`);
  *   - in a server's code, the header's name WRITTEN: as a key that is given a value (`'Content-Security-Policy':
  *     policy`, in a list of headers wherever it is kept, handed to a response there or later), assigned by its name
  *     (`headers['Content-Security-Policy'] = policy`), or beside a `value` in a framework's list of headers
@@ -45,19 +52,23 @@ const TEST_FOLDERS = new Set(['test', 'tests', '__tests__', '__mocks__', 'spec',
  *     `netlify.toml`, `vercel.json`, nginx, Apache and Caddy files);
  *   - `<meta http-equiv="Content-Security-Policy">` in a page or a template;
  *   - helmet: its `contentSecurityPolicy` call or option, the directives it is given (`scriptSrc: [...]`, in
- *     whichever file they are kept), or helmet called with no word about a policy, which sends its own.
+ *     whichever file they are kept), or helmet called with no word about a policy, which sends its own;
+ *   - Astro's own switch (`csp` in `astro.config`), see `policyAstroWrites`.
  *
  * A missed policy costs more than a warning too many: the agent then silently does not load. So a name that is
  * given a value is a policy unless what is there plainly says otherwise. Nothing is said only where the name is
  * READ or LISTED, as in a tool that looks for the header in the answers of other websites: looked up
  * (`headers.get(name)`, `headers[name]`), compared (`case 'content-security-policy':`), taken out of an answer
- * (`const { 'content-security-policy': policy } = answer.headers`), an entry of a list of names, or a key whose
- * value cannot be a header's value (a label, an object of notes, a function that checks it, a type).
+ * (`const { 'content-security-policy': policy } = answer.headers`), an entry of a list of names, a property of
+ * a TypeScript `interface` or `type`, or a key whose value cannot be a header's value (a label, an object of notes,
+ * a function that checks it, a type).
  *
  * `Content-Security-Policy-Report-Only` only reports and blocks nothing: it is not one.
  */
 const HEADER_NAME = 'Content-Security-Policy(?!-Report-Only)';
 const HEADER_SET_BY_A_CALL = new RegExp(`(?:setHeader|writeHead|\\.set|\\.header|\\.append|\\bheader)\\s*\\(\\s*["'\`]${HEADER_NAME}`, 'i');
+/** `const POLICY_HEADER = 'Content-Security-Policy'`: the name kept in a constant. */
+const NAME_IN_A_CONSTANT = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::\\s*string\\s*)?=\\s*["'\`]${HEADER_NAME}["'\`]`, 'gi');
 const HEADER_AS_A_KEY = new RegExp(`["'\`]${HEADER_NAME}["'\`]\\s*\\]?\\s*:`, 'gi');
 /** `headers['Content-Security-Policy'] = ...`: written by its name. */
 const HEADER_ASSIGNED = new RegExp(`\\[\\s*["'\`]${HEADER_NAME}["'\`]\\s*\\]\\s*=(?![=>])`, 'gi');
@@ -199,10 +210,10 @@ function namesIn(code: string): string[] {
     return [...new Set(withoutText.match(NAME_IN_CODE) ?? [])].filter((name) => !NOT_A_NAME.has(name));
 }
 
-/** What a name is declared as in this file: the code after `const name =`, `function` for a function, or null when it comes from elsewhere. */
+/** What a name is declared as in this file: the code after `const name =`, `function` for a function or a type, or null when it comes from elsewhere. */
 function declaredAs(text: string, name: string): string | null {
     const escaped = name.replace(/[$]/g, '\\$');
-    if (new RegExp(`\\bfunction\\s+${escaped}\\s*\\(`).test(text)) return 'function';
+    if (new RegExp(`\\bfunction\\s+${escaped}\\s*\\(|\\b(?:type|interface)\\s+${escaped}\\b`).test(text)) return 'function';
     const declared = new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*(?::[^=;]+)?=(?![=>])`).exec(text);
     return declared ? valueOfAStatement(text, declared.index + declared[0].length) : null;
 }
@@ -250,6 +261,24 @@ function mayRestrict(says: ValueSays): boolean {
     return says === 'restricts' || says === 'elsewhere';
 }
 
+/** What opens a TypeScript type just before its brace: `interface Name`, `interface Name extends Other`, `type Name =`, `type Name = Other &`. */
+const OPENS_A_TYPE = /(?:\binterface\s+[\w$]+(?:<[^{}]*>)?(?:\s+extends\s+[^{}]+)?|\btype\s+[\w$]+(?:<[^{}]*>)?\s*=(?:[^;{}=]*[&|])?)\s*$/;
+
+/**
+ * True when the text at `index` is inside the braces of a TypeScript `interface` or `type`, at any depth: a
+ * property there is the shape of something, and sets nothing.
+ */
+function isInsideAType(text: string, index: number): boolean {
+    let closed = 0;
+    for (let position = index - 1; position >= Math.max(0, index - LONGEST_VALUE); position -= 1) {
+        const character = text[position];
+        if (character === '}') closed += 1;
+        else if (character === '{' && closed > 0) closed -= 1;
+        else if (character === '{' && OPENS_A_TYPE.test(text.slice(Math.max(0, position - 300), position))) return true;
+    }
+    return false;
+}
+
 /**
  * What the header's name says where it is written in a server's code: true when a policy that restricts scripts or
  * frames is set there, or one whose text cannot be read; false when the name is only read or listed, or the policy
@@ -259,6 +288,7 @@ function headerIsWrittenAndRestricts(text: string): boolean {
     for (const match of text.matchAll(HEADER_AS_A_KEY)) {
         // Not a key: a name that is compared with (`case 'content-security-policy':`) or chosen (`x ? 'a' : 'b'`).
         if (/(?:\bcase|\?)\s*$/.test(text.slice(Math.max(0, match.index - 40), match.index))) continue;
+        if (isInsideAType(text, match.index)) continue;
         const after = match.index + match[0].length;
         // Taken out of an answer's headers (`const { 'content-security-policy': policy } = answer.headers`): read.
         const closes = endOfCode(text, after, () => false);
@@ -276,9 +306,20 @@ function headerIsWrittenAndRestricts(text: string): boolean {
     return false;
 }
 
+/**
+ * The same calls with the header's name kept in a constant of this file (`setHeader(POLICY_HEADER, policy)`), as
+ * a pattern, or null when the file keeps the name in none. Only a call that hands over a value counts: the name
+ * and then a comma. `request.header(POLICY_HEADER)` reads.
+ */
+function setByAConstant(text: string): RegExp | null {
+    const constants = [...text.matchAll(NAME_IN_A_CONSTANT)].map((match) => match[1].replace(/[$]/g, '\\$'));
+    return constants.length === 0 ? null : new RegExp(`(?:setHeader|writeHead|\\.set|\\.header|\\.append|\\bheader)\\s*\\(\\s*(?:${constants.join('|')})\\s*,`);
+}
+
 function lineOfPolicy(text: string, fileName: string, major: () => number | null): { line: number; somePages: boolean } | null {
     const isAHeadersFile = HEADERS_FILE.test(fileName);
-    const headerIsSet = HEADER_SET_BY_A_CALL.test(text) || META_TAG.test(text) || (isAHeadersFile && HEADER_IN_A_HEADERS_FILE.test(text));
+    const byAConstant = SERVER_CODE.test(fileName) || /\.[cm]?[jt]sx$/i.test(fileName) ? setByAConstant(text) : null;
+    const headerIsSet = HEADER_SET_BY_A_CALL.test(text) || byAConstant?.test(text) === true || META_TAG.test(text) || (isAHeadersFile && HEADER_IN_A_HEADERS_FILE.test(text));
     const usesHelmet = !isAHeadersFile && NAMES_HELMET.test(text) && (HELMET_POLICY.test(text) || HELMET_ALONE.test(text));
     // A header whose value is in this file is judged by its directives; one whose value is kept elsewhere is reported.
     const restricts = (headerIsSet && (RESTRICTING_DIRECTIVE.test(text) || !ANY_DIRECTIVE.test(text)))
@@ -294,7 +335,7 @@ function lineOfPolicy(text: string, fileName: string, major: () => number | null
     if (found === -1) return null;
     // A header set inside one route's handler is sent on that route's pages only.
     let somePages = false;
-    const setAt = lines.findIndex((line) => HEADER_SET_BY_A_CALL.test(line));
+    const setAt = lines.findIndex((line) => HEADER_SET_BY_A_CALL.test(line) || byAConstant?.test(line) === true);
     if (setAt !== -1) {
         for (let above = setAt; above >= Math.max(0, setAt - LINES_ABOVE_FOR_THE_ROUTE); above -= 1) {
             const opener = ROUTE_OR_MIDDLEWARE.exec(lines[above]);
@@ -304,6 +345,36 @@ function lineOfPolicy(text: string, fileName: string, major: () => number | null
         }
     }
     return { line: found + 1, somePages };
+}
+
+/** Astro's settings file, in the project's own folder. */
+const ASTRO_SETTINGS = /^astro\.config\.[cm]?[jt]s$/;
+/** The switch, on: `csp: true` or `csp: { ... }`, under `experimental` (Astro 5.9) or `security` (Astro 6). */
+const ASTRO_SWITCH = /\bcsp\s*:\s*(?=true\b|\{)/g;
+const RESTRICTS_FRAMES = /\b(?:default|frame|child)-src\b/;
+
+/**
+ * The policy Astro writes itself. With `csp` switched on in its settings, Astro adds a `<meta>` element with a
+ * Content Security Policy to every page it builds: `script-src 'self'` and a hash for each script it bundles.
+ * Its documentation says that external scripts are not supported out of the box, and that the addresses scripts
+ * may come from are listed in `scriptDirective.resources` (where `'self'` has to be repeated to be kept). So the
+ * agent's script, which comes from another address, is blocked on such a website until it is listed there. Frames
+ * are not restricted unless `directives` holds `default-src` or `frame-src`.
+ *
+ * Null when the switch is off or absent, and when the settings already name what they have to.
+ */
+function policyAstroWrites(text: string): { line: number; script: boolean; frames: boolean } | null {
+    for (const match of text.matchAll(ASTRO_SWITCH)) {
+        // Not in a line that is commented out.
+        const lineStart = text.lastIndexOf('\n', match.index) + 1;
+        if (/^\s*(?:\/\/|\*|\/\*)/.test(text.slice(lineStart, match.index))) continue;
+        const value = valueOfAnEntry(text, match.index + match[0].length);
+        const script = !value.includes(AGENT_SCRIPT_HOST);
+        const frames = RESTRICTS_FRAMES.test(value) && !value.includes(AGENT_FRAME_HOST);
+        if (!script && !frames) return null;
+        return { line: text.slice(0, match.index).split('\n').length, script, frames };
+    }
+    return null;
 }
 
 /**
@@ -322,6 +393,10 @@ export function findContentSecurityPolicy(folder: string): PolicyFound | null {
     for (const file of files) {
         const text = readText(path.join(folder, file));
         if (text === null) continue;
+        if (ASTRO_SETTINGS.test(file)) {
+            const written = policyAstroWrites(text);
+            if (written !== null) return { file, line: written.line, astro: { script: written.script, frames: written.frames } };
+        }
         const found = lineOfPolicy(text, path.posix.basename(file), () => helmetMajor(folder, file));
         if (found === null) continue;
         // A policy that already names both addresses needs nothing said about it.

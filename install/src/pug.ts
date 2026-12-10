@@ -162,6 +162,51 @@ export function pugIncludeTargets(source: string): string[] {
     });
 }
 
+/** A template's text in two kinds: what it shows where it stands, and what its mixins would show where they are called. */
+export interface PugParts {
+    /** The template without its mixin definitions. */
+    readonly outside: string;
+    readonly mixins: ReadonlyArray<{ readonly name: string; readonly body: string }>;
+}
+
+/**
+ * The template apart from its mixins. `mixin name(...)` and the lines below it that are indented deeper define a
+ * mixin: they show nothing until the mixin is called (`+name`), so what is in them is on a page only then.
+ */
+export function pugMixinParts(source: string): PugParts {
+    const outside: string[] = [];
+    const mixins: Array<{ name: string; body: string[] }> = [];
+    let inside: { indentation: number; body: string[] } | null = null;
+    for (const line of linesOf(source)) {
+        const text = source.slice(line.start, line.end);
+        if (inside !== null && (line.content === '' || line.indentation.length > inside.indentation)) {
+            inside.body.push(text);
+            continue;
+        }
+        inside = null;
+        const mixin = !line.insideText ? /^mixin\s+([\w-]+)/.exec(line.content) : null;
+        if (mixin) {
+            inside = { indentation: line.indentation.length, body: [] };
+            mixins.push({ name: mixin[1], body: inside.body });
+        } else {
+            outside.push(text);
+        }
+    }
+    return { outside: outside.join('\n'), mixins: mixins.map((mixin) => ({ name: mixin.name, body: mixin.body.join('\n') })) };
+}
+
+/**
+ * The mixins a piece of a template calls: `+name`, `+name(args)`, also after a tag and a colon (`li: +link`).
+ * `*` stands for a call whose name is worked out when the page is made (`+#{name}`): any mixin may be meant.
+ */
+export function pugMixinCalls(text: string): string[] {
+    return linesOf(text).flatMap((line) => {
+        if (line.insideText) return [];
+        const call = /(?:^|:\s*)\+(#\{|[\w-]+)/.exec(line.content);
+        return call ? [call[1] === '#{' ? '*' : call[1]] : [];
+    });
+}
+
 /** True when the template declares a block for other templates to fill (`block content`): the mark of a layout. */
 export function declaresPugBlocks(source: string): boolean {
     return linesOf(source).some((line) => !line.insideText && /^block\s+(?!append\b|prepend\b)[\w-]+/.test(line.content));

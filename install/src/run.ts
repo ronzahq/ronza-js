@@ -360,6 +360,17 @@ function isAVeryLargeChange(plan: ChangesPlan): boolean {
 /** The warning about a Content Security Policy: the agent is two addresses that the policy has to allow. */
 function printPolicyWarning(context: Context, policy: PolicyFound | null): void {
     if (policy === null) return;
+    if (policy.astro) {
+        // Astro writes this policy itself, and it is allowed in Astro's settings: said as its documentation says it.
+        const said = [`Astro writes a Content Security Policy into every page of this website (${shown(policy.file)}, line ${policy.line}).`];
+        if (policy.astro.script) said.push('The agent\'s script is blocked until the settings allow its address: Astro\'s documentation says to list it under scriptDirective.resources, with \'self\' beside it, as in csp: { scriptDirective: { resources: ["\'self\'", "https://cdn.ronza.ai"] } }.');
+        else said.push('The agent\'s chat is blocked until the settings allow its frame: add "frame-src https://widget.ronza.ai" to directives.');
+        said.push('The installer does not change the settings; add it there.');
+        if (policy.astro.script && policy.astro.frames) said.push('These settings restrict frames too: allow https://widget.ronza.ai under frame-src in directives.');
+        context.print(said.join(' '));
+        context.print('');
+        return;
+    }
     // A policy set on one route of a server holds for that route's pages, and is said so.
     const where = policy.somePages ? ' on some pages' : '';
     const blocked = policy.somePages ? 'The agent is blocked on those pages' : 'The agent is blocked';
@@ -1048,6 +1059,8 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     if (options.dryRun) {
         // A dry run asks nothing, so it says what a real run would ask, and what --yes does about it.
         if (aboutForms !== null) print(`Without --dry-run this is asked first: "${aboutForms.replace(/ \(y\/N\) $/, '')}" With --yes, or with no terminal, it is not asked: nothing is changed, and the run ends with "${HOW_TO_ADD_IT_ALL_THE_SAME}"`);
+        // The same for a very large change, whose question --yes does not answer either.
+        if (isAVeryLargeChange(plan) && !options.allowManyFiles) print(`Without --dry-run this is asked first: "Change all ${plan.changes.length} files?" --yes does not answer it; with no terminal nothing is changed unless --allow-many-files is given.`);
         print('Dry run: nothing was changed.');
         return EXIT_CODE.done;
     }

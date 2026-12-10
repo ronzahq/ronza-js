@@ -104,9 +104,14 @@ are ordinary pages unless such a field is in them. A wrong guess costs nothing: 
 the line to it by hand.
 
 A layout or partial that holds such a form (a login box in the header of every page) is another matter: its
-pages are ordinary pages. The form may be in the file itself or in a file it includes: a Pug `include` is followed
-through every include below it, and the components an Astro or Next.js layout imports from the project are
-followed two imports deep. The plan says so before the diff and names the file the field is in, "Every page of
+pages are ordinary pages. The form may be in the file itself or in a file it includes. A Pug `include` is followed
+through every include below it; a form inside a `mixin` counts only where the mixin is called (`+name`), so a
+layout that includes a file of mixins for its pages to call holds no form. The components an Astro or Next.js
+layout renders are followed through the project's imports by name: a layout that imports `AuthProvider` from a
+file is asked about only if `AuthProvider`, or something it renders, holds the field, and not for a `LoginForm`
+that the same file exports for the login page. Imports are found by relative path, by the `baseUrl` and `paths` of
+`tsconfig.json` or `jsconfig.json`, and through index files that pass a name on (`export { Header } from
+'./header'`, `export * from './header'`). The plan says so before the diff and names the file the field is in, "Every page of
 this website has a sign-in form, in views/partials/header.pug (it has a password field), which views/layout.pug
 includes", and asks "Add the agent to a layout that holds a sign-in form?", where the answer is no unless you say
 yes. `--yes` does not answer it: with no terminal, or with `--yes`, nothing is changed and the last line says to
@@ -153,6 +158,19 @@ read or listed, as in a tool that checks other websites for it (a table of heade
 for text that merely looks like a policy (a list of example headers), or for `helmet()` with no word about a policy
 in a helmet older than version 4, which sent none. A policy that restricts neither scripts nor frames
 (`frame-ancestors` alone) is not reported. It never changes the policy: add the two addresses there yourself.
+
+A header set by a constant that holds its name (`const POLICY_HEADER = 'Content-Security-Policy'`, then
+`setHeader(POLICY_HEADER, policy)`) is found like one set by its name. The name as a property of a TypeScript
+`interface` or `type` sets nothing, and nothing is said about it.
+
+Astro can write a policy itself: with `csp` switched on in `astro.config` (`experimental.csp` from Astro 5.9,
+`security.csp` in Astro 6), every built page gets a policy that allows the site's own scripts only. Astro's
+documentation says that external scripts are not supported out of the box and that the addresses scripts may come
+from are listed in `scriptDirective.resources`, where `'self'` has to be repeated to be kept. The installer says so
+before the change, with the file and the line, and prints what to add:
+`csp: { scriptDirective: { resources: ["'self'", "https://cdn.ronza.ai"] } }`, and `frame-src
+https://widget.ronza.ai` in `directives` when those restrict frames. Astro does not apply this policy in `astro
+dev`, so an agent that shows there can still be blocked on the built website.
 
 ### Replacing the agent
 
@@ -201,6 +219,24 @@ When nothing can be asked (a script, a coding assistant, CI), the installer neve
 - sign-in, payment and administrator pages are never changed, and neither is a layout that holds a sign-in form,
   unless `--include-sensitive-pages` is given;
 - a change of more than 20 files is made only with `--allow-many-files`.
+
+## Known limits
+
+- A Content Security Policy warning can be one too many when the header's name is a key whose value the installer
+  cannot read. Three shapes of a tool that only checks other websites for the header are warned about for that
+  reason: the name with a function imported from another file (`'content-security-policy': checkPolicy`), with a
+  translated label (`'Content-Security-Policy': t('headers.policy')`), and with a schema
+  (`'content-security-policy': z.string()`). The warning changes nothing, and the install goes on.
+- A sign-in form that a layout shows through its components is looked for at most 4 imports away from the layout,
+  and in at most 200 files, nearest first. A form further away is not found.
+- A form reached through a path that is built when the program runs (a dynamic import of a computed path, a
+  component chosen by a name kept in a string) is not found. A dynamic import whose path is written out
+  (`import('./login-dialog')`) is followed, and that file is taken whole.
+- A file that is not JavaScript or TypeScript (`.astro`, `.vue`, `.svelte`, `.mdx`), or that cannot be read as
+  code, is taken whole: every component it imports counts, whether it is shown or not. This can ask about a form
+  that is not on every page; it never passes one over.
+- `tsconfig.json` is read in the project's folder only. `baseUrl` and `paths` that come from a file it `extends`
+  are not read; `@/` and `~/` are then tried from `src` and from the project's folder.
 
 ## Requirements
 

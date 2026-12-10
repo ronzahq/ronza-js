@@ -298,3 +298,80 @@ describe('a header name that is read or listed is not a policy', () => {
         for (const read of reads) expect(findContentSecurityPolicy(projectWith({ 'lib/headers.ts': read })), read).toBeNull();
     });
 });
+
+describe('a header whose name is kept in a constant', () => {
+    const SERVER = (name: string, call: string, policy: string) => [
+        'const express = require(\'express\');',
+        'const app = express();',
+        '',
+        `const POLICY_HEADER = ${name};`,
+        `const policy = ${policy};`,
+        '',
+        'app.use(function (request, response, next) {',
+        `    ${call}`,
+        '    next();',
+        '});',
+        '',
+    ].join('\n');
+    const RESTRICTS = '["default-src \'self\'", "script-src \'self\'", "frame-src \'none\'"].join(\'; \')';
+
+    it('is found where a call sets it by that constant', () => {
+        for (const call of ['response.setHeader(POLICY_HEADER, policy);', 'response.set(POLICY_HEADER, policy);', 'response.header(POLICY_HEADER, policy);', 'response.headers.append(POLICY_HEADER, policy);']) {
+            expect(findContentSecurityPolicy(projectWith({ 'app.js': SERVER('\'Content-Security-Policy\'', call, RESTRICTS) })), call).toEqual({ file: 'app.js', line: 4 });
+        }
+        // The policy's text kept in another file: still one.
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': SERVER('"Content-Security-Policy"', 'response.setHeader(POLICY_HEADER, policy);', 'require("./policy")') }))).toEqual({ file: 'app.js', line: 4 });
+        // On one route only.
+        const route = 'const NAME = \'Content-Security-Policy\';\n\nrouter.get(\'/embed\', (request, response) => {\n    response.setHeader(NAME, "script-src \'self\'");\n    response.render(\'embed\');\n});\n';
+        expect(findContentSecurityPolicy(projectWith({ 'routes/embed.js': route }))).toEqual({ file: 'routes/embed.js', line: 1, somePages: true });
+    });
+
+    it('is nothing to warn about when the constant is only read with, names the header that only reports, or the policy restricts neither', () => {
+        const read = 'const POLICY_HEADER = \'content-security-policy\';\n\nexport async function grade(address) {\n    const answer = await fetch(address);\n    return answer.headers.get(POLICY_HEADER) ? \'A\' : \'F\';\n}\n';
+        expect(findContentSecurityPolicy(projectWith({ 'lib/grade.js': read }))).toBeNull();
+        const asked = 'const POLICY_HEADER = \'content-security-policy\';\n\nexport function policyOf(request) {\n    return request.header(POLICY_HEADER);\n}\n';
+        expect(findContentSecurityPolicy(projectWith({ 'lib/grade.js': asked }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': SERVER('\'Content-Security-Policy-Report-Only\'', 'response.setHeader(POLICY_HEADER, policy);', RESTRICTS) }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': SERVER('\'Content-Security-Policy\'', 'response.setHeader(POLICY_HEADER, policy);', '"frame-ancestors \'none\'"') }))).toBeNull();
+    });
+});
+
+describe('the Content Security Policy that Astro writes itself', () => {
+    const CONFIG = (setting: string) => `import { defineConfig } from 'astro/config';\n\nexport default defineConfig({\n    site: 'https://example.com',\n    ${setting}\n});\n`;
+
+    it('is found in the settings of an Astro site, under either name the switch has had, as a switch or with options', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'astro.config.mjs': CONFIG('experimental: {\n        csp: true,\n    },') }))).toEqual({ file: 'astro.config.mjs', line: 6, astro: { script: true, frames: false } });
+        expect(findContentSecurityPolicy(projectWith({ 'astro.config.ts': CONFIG('security: { csp: true },') }))).toEqual({ file: 'astro.config.ts', line: 5, astro: { script: true, frames: false } });
+        const withOptions = CONFIG('experimental: {\n        csp: {\n            algorithm: \'SHA-512\',\n            directives: ["default-src \'self\'", "img-src \'self\' https://images.example.com"],\n        },\n    },');
+        expect(findContentSecurityPolicy(projectWith({ 'astro.config.mjs': withOptions }))).toEqual({ file: 'astro.config.mjs', line: 6, astro: { script: true, frames: true } });
+    });
+
+    it('is nothing to say when it is off, or already allows the agent', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'astro.config.mjs': CONFIG('experimental: { csp: false },') }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'astro.config.mjs': CONFIG('// experimental: { csp: true },') }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'astro.config.mjs': CONFIG('integrations: [],') }))).toBeNull();
+        const allowed = CONFIG('experimental: {\n        csp: {\n            scriptDirective: { resources: ["\'self\'", "https://cdn.ronza.ai"] },\n        },\n    },');
+        expect(findContentSecurityPolicy(projectWith({ 'astro.config.mjs': allowed }))).toBeNull();
+        // Frames are restricted too: the script's address alone is not enough.
+        const framesToo = allowed.replace('scriptDirective:', 'directives: ["default-src \'self\'"],\n            scriptDirective:');
+        expect(findContentSecurityPolicy(projectWith({ 'astro.config.mjs': framesToo }))).toEqual({ file: 'astro.config.mjs', line: 6, astro: { script: false, frames: true } });
+        expect(findContentSecurityPolicy(projectWith({ 'astro.config.mjs': framesToo.replace('"default-src \'self\'"', '"default-src \'self\'", "frame-src https://widget.ronza.ai"') }))).toBeNull();
+        // The same words in a file that is not Astro's settings say nothing.
+        expect(findContentSecurityPolicy(projectWith({ 'src/settings.ts': 'export const features = {\n    experimental: { csp: true },\n};\n' }))).toBeNull();
+    });
+});
+
+describe('the header\'s name in a TypeScript type', () => {
+    it('is nothing to warn about: a type sets nothing, whatever its properties are typed as', () => {
+        const types = [
+            'type HeaderValue = string | undefined;\n\nexport interface SecurityHeaders {\n  "content-security-policy": HeaderValue;\n  "x-frame-options": HeaderValue;\n}\n',
+            'import type { HeaderValue } from "./values";\n\nexport type SecurityHeaders = {\n  "content-security-policy": HeaderValue;\n};\n',
+            'import type { Grade } from "./grades";\n\nexport interface Report extends Base {\n  url: string;\n  headers: {\n    "content-security-policy": Grade<string>;\n  };\n}\n',
+            'export type Found = Partial<Other> & {\n  "Content-Security-Policy": Policy | null,\n};\n',
+        ];
+        for (const type of types) expect(findContentSecurityPolicy(projectWith({ 'src/types/headers.ts': type })), type).toBeNull();
+        // A list of headers that is typed is still a list of headers.
+        const typed = 'import { policy } from "./policy";\n\ninterface Headers {\n  [name: string]: string;\n}\n\nexport const securityHeaders: Headers = {\n  "Content-Security-Policy": policy,\n};\n';
+        expect(findContentSecurityPolicy(projectWith({ 'src/headers.ts': typed }))).toEqual({ file: 'src/headers.ts', line: 8 });
+    });
+});

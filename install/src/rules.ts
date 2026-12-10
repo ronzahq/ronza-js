@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { isFile, listFiles, readText } from './files.ts';
-import { importedProjectFiles } from './imports.ts';
+import { followerOfImports } from './imports.ts';
 import type { InstallValues } from './install-values.ts';
 import { addChatToLayout, addWidgetToEntry, chatComponentSource, rendersTheHtmlElement, styleOfSource } from './jsx.ts';
 import { generatorOfPage, hasABodyOfItsOwn, insertAboveClosingBody, isAGeneratorTemplate, isAnAmpPage, isAWholeDocument } from './markup.ts';
@@ -8,7 +8,9 @@ import {
     htmlPages, MOST_HTML_PAGES, nextAppFolder, nextLayouts, otherKindOfProject, readProject, separateProjectsBelow, staticSiteGenerator,
     type RuleName, type SeparateProject,
 } from './project.ts';
-import { addScriptToPugBody, appendToPugPartial, countPugBodies, declaresPugBlocks, includesAtTheEndOfBody, pugExtendsTargets, pugIncludeTargets } from './pug.ts';
+import {
+    addScriptToPugBody, appendToPugPartial, countPugBodies, declaresPugBlocks, includesAtTheEndOfBody, pugExtendsTargets, pugIncludeTargets, pugMixinCalls, pugMixinParts,
+} from './pug.ts';
 import { formInAFile, whySensitive, whySensitiveByName } from './sensitive.ts';
 
 /**
@@ -125,56 +127,64 @@ export interface PartsOfTheApp {
     readonly withoutIt: ReadonlyArray<{ readonly folder: string; readonly pages: number; readonly rootLayout: string | null }>;
 }
 
-/** How a shared file's other files are found, for the form it may hold through them. */
-interface FilesItUses {
-    /** The project files one file includes or imports. */
-    readonly of: (file: string) => readonly string[];
-    /** How many files away from the shared file is still looked at. */
-    readonly atMost: number;
-}
+/** The form a shared file holds, and the file the field is in when that is another file. */
+type FormHeld = { readonly why: string; readonly form: string; readonly heldIn?: string } | null;
 
-/** The most files one shared file is followed through. A layout uses a handful; this only bounds a tangle. */
-const MOST_FILES_FOLLOWED = 500;
-/** A layout's components are followed this many imports deep: the header it renders, and what the header renders. */
-const IMPORTS_FOLLOWED = 2;
-
-/**
- * The shared files among `files` that hold a form: in the file itself, or in a file it uses (a partial a Pug
- * template includes, a component a layout imports), followed from file to file. The nearest file with a field is
- * the one named. A file is looked at once, so files that include each other end the search and do not hang it.
- */
-function formsIn(files: readonly string[], kind: FormInASharedFile['kind'], sourceOf: (file: string) => string | null | undefined, uses?: FilesItUses): FormInASharedFile[] {
+/** The shared files among `files` that hold a form, by what `heldBy` finds for each. */
+function formsIn(files: readonly string[], kind: FormInASharedFile['kind'], heldBy: (file: string) => FormHeld): FormInASharedFile[] {
     return files.flatMap((file) => {
-        const seen = new Set<string>([file]);
-        let level: readonly string[] = [file];
-        for (let away = 0; level.length > 0 && seen.size <= MOST_FILES_FOLLOWED; away += 1) {
-            for (const current of level) {
-                const form = formInAFile(sourceOf(current) ?? '');
-                if (form !== null) return [{ file, kind, ...form, ...(current === file ? {} : { heldIn: current }) }];
-            }
-            if (uses === undefined || away >= uses.atMost) break;
-            const next: string[] = [];
-            for (const current of level) {
-                for (const used of uses.of(current)) {
-                    if (seen.has(used)) continue;
-                    seen.add(used);
-                    next.push(used);
-                }
-            }
-            level = next;
-        }
-        return [];
+        const form = heldBy(file);
+        return form === null ? [] : [{ file, kind, ...form }];
     });
 }
 
-/** The files a component or a layout imports from the project, read when they are asked for and kept. */
-function importsOfTheProject(folder: string): { readonly sourceOf: (file: string) => string | null; readonly uses: FilesItUses } {
-    const sources = new Map<string, string | null>();
-    const sourceOf = (file: string) => {
-        if (!sources.has(file)) sources.set(file, readText(path.join(folder, file)));
-        return sources.get(file) ?? null;
-    };
-    return { sourceOf, uses: { of: (file) => importedProjectFiles(folder, file, sourceOf(file) ?? ''), atMost: IMPORTS_FOLLOWED } };
+/** The most templates one shared template is followed through. A layout includes a handful; this only bounds a tangle. */
+const MOST_FILES_FOLLOWED = 500;
+
+/**
+ * The form a Pug layout or partial holds: in the template itself, or in a template it includes, through however
+ * many includes (a header with a login box). A template is looked at once, so templates that include each other
+ * end the search and do not hang it. The nearest template with a field is the one named.
+ *
+ * A field inside a mixin's definition is on a page only where the mixin is called. So it counts only when the
+ * mixin is called (`+name`) somewhere in the layout or in what it includes, outside of mixins or inside a mixin
+ * that is called itself. A layout that only includes a file of mixins, for its pages to call, holds no form.
+ */
+function formHeldByPug(file: string, sourceOf: (template: string) => string | undefined, includesOf: (template: string) => readonly string[]): FormHeld {
+    const reached = [file];
+    for (let index = 0; index < reached.length && reached.length <= MOST_FILES_FOLLOWED; index += 1) {
+        for (const included of includesOf(reached[index])) if (!reached.includes(included)) reached.push(included);
+    }
+    const parts = reached.map((template) => ({ template, ...pugMixinParts(sourceOf(template) ?? '') }));
+    // Which mixins are called: from the templates themselves, and then from the mixins those calls reach.
+    const called = new Set<string>();
+    const toFollow = parts.flatMap((part) => pugMixinCalls(part.outside));
+    for (let name = toFollow.pop(); name !== undefined; name = toFollow.pop()) {
+        if (called.has(name)) continue;
+        called.add(name);
+        for (const part of parts) for (const mixin of part.mixins) if (name === '*' || mixin.name === name) toFollow.push(mixin.name, ...pugMixinCalls(mixin.body));
+    }
+    for (const part of parts) {
+        const shown = [part.outside, ...part.mixins.filter((mixin) => called.has(mixin.name)).map((mixin) => mixin.body)];
+        for (const text of shown) {
+            const form = formInAFile(text);
+            if (form !== null) return { ...form, ...(part.template === file ? {} : { heldIn: part.template }) };
+        }
+    }
+    return null;
+}
+
+/**
+ * The form a layout of components holds (Astro, Next.js): in what the layout renders itself, or in a component it
+ * renders, followed by name through the project's imports (see `imports.ts`). `whole` for a layout that is all
+ * template. The nearest file with a field is the one named.
+ */
+function formHeldByComponents(file: string, follower: ReturnType<typeof followerOfImports>, whole: boolean): FormHeld {
+    for (const piece of follower.piecesRenderedBy(file, whole)) {
+        const form = formInAFile(piece.text);
+        if (form !== null) return { ...form, ...(piece.file === file ? {} : { heldIn: piece.file }) };
+    }
+    return null;
 }
 
 export interface PlanOptions {
@@ -486,8 +496,8 @@ function planNext(folder: string, values: InstallValues, chosen: readonly string
     const partsOfTheApp = partsOfANextApp(folder, toEdit);
     const sensitiveScreens = sensitiveScreensOfNext(folder).filter((screen) => toEdit.some((layout) => isBelow(screen, layout)));
     // A root layout that holds a sign-in form, itself or in a component it renders, puts it on every page: said, and asked about.
-    const imports = importsOfTheProject(folder);
-    const forms = options.includeSensitivePages ? [] : formsIn(toEdit, 'layout', imports.sourceOf, imports.uses);
+    const follower = followerOfImports(folder);
+    const forms = options.includeSensitivePages ? [] : formsIn(toEdit, 'layout', (layout) => formHeldByComponents(layout, follower, false));
     return {
         kind: 'changes', changes: toEdit.flatMap((layout) => editable.get(layout) ?? []), packageName: REACT_PACKAGE, leftOut, notPicked: [], separateProjects: [],
         ...(sensitiveScreens.length > 0 ? { sensitiveScreens } : {}),
@@ -550,8 +560,8 @@ function importedAstroFile(fromFile: string, target: string, files: ReadonlySet<
  * Left alone and named: a document shown inside a frame; a sign-in, payment or administrator page that is a
  * document itself; and a document that mostly such pages use (the pages under `src/pages` that import it, directly
  * or through another file). A project of another kind in a folder below is named, and its files are not changed.
- * A layout that holds a sign-in form, itself or in a component it imports (two imports deep), is changed, said and
- * asked about.
+ * A layout that holds a sign-in form, itself or in a component it renders (followed through the project's imports),
+ * is changed, said and asked about.
  */
 function planAstro(folder: string, values: InstallValues, options: PlanOptions): RulePlan {
     const line = `<script is:inline async src="${values.scriptAddress}"></script>`;
@@ -591,7 +601,7 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
     const sharedWithSensitive: SharedWithSensitive = [];
     const forms: FormInASharedFile[] = [];
     // The components a layout renders (`.astro`, or a framework's), for the form one of them may hold.
-    const componentsOfTheProject = importsOfTheProject(folder);
+    const follower = followerOfImports(folder);
     const isSensitive = (page: string) => !options.includeSensitivePages && whySensitive(page, sources.get(page) ?? null) !== null;
     for (const file of files) {
         const before = sources.get(file);
@@ -623,7 +633,7 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
         }
         changes.push({ path: file, before, after: result.text });
         if (sensitive.length > 0) sharedWithSensitive.push({ file, sensitive, of: itsPages.length });
-        if (isShared && !options.includeSensitivePages) forms.push(...formsIn([file], 'layout', (used) => sources.get(used) ?? componentsOfTheProject.sourceOf(used), componentsOfTheProject.uses));
+        if (isShared && !options.includeSensitivePages) forms.push(...formsIn([file], 'layout', (layout) => formHeldByComponents(layout, follower, true)));
     }
     if (changes.length === 0) {
         if (leftOut.length === 0) return { kind: 'does-not-apply', why: sensitivePages.length > 0 ? onlySensitivePages(sensitivePages) : 'No file has a body tag of its own.' };
@@ -682,7 +692,8 @@ const FEWEST_TEMPLATES_OF_A_WEBSITE = 3;
  * (more than half), and a partial whose own name is one of those words, is not offered at all, not even as a
  * question. A layout or partial that a few such pages share with the rest is used, and the plan names those pages.
  * A layout or partial that holds a sign-in form, itself or in a file it includes (a header with a login box), is
- * used too: its pages are ordinary pages. The plan says where the form is, and a person is asked about it.
+ * used too: its pages are ordinary pages. The plan says where the form is, and a person is asked about it. A form
+ * in a mixin counts where the mixin is called, not where it is defined.
  *
  * Left alone and named in every case: an email (by its folder or name), a page shown inside a frame, and a layout
  * that nothing extends. A project of another kind in a folder below (an app with its own package.json) is named and
@@ -757,9 +768,9 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
     // the header of every page does not make those pages sign-in pages. That form is said, and asked about.
     const whyOfLayout = (layout: string) => (includeSensitive ? null : whySensitiveByName(layout) ?? (areMostlySensitive(pagesOfLayout.get(layout) ?? []) ? MOSTLY_SENSITIVE_PAGES : null));
     // A layout or a partial holds a form that is in a file it includes too (a header with a login box), through
-    // however many includes.
-    const included: FilesItUses = { of: (file) => pugIncludeTargets(sources.get(file) ?? '').flatMap((target) => includedPartial(file, target, known) ?? []), atMost: Infinity };
-    const formsInShared = (files: readonly string[], kind: FormInASharedFile['kind']) => (includeSensitive ? [] : formsIn(files, kind, (file) => sources.get(file), included));
+    // however many includes; a form in a mixin, only when the mixin is called there.
+    const includesOf = (file: string) => pugIncludeTargets(sources.get(file) ?? '').flatMap((target) => includedPartial(file, target, known) ?? []);
+    const formsInShared = (files: readonly string[], kind: FormInASharedFile['kind']) => (includeSensitive ? [] : formsIn(files, kind, (file) => formHeldByPug(file, (template) => sources.get(template), includesOf)));
     const whyOfDocument = (template: string) => (allLayouts.includes(template) ? whyOfLayout(template) : whyOf(template));
     const layouts = allLayouts.filter((layout) => whyOfLayout(layout) === null);
     const pages = allPages.filter((page) => !isSensitive(page));
