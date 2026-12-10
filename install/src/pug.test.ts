@@ -94,3 +94,51 @@ describe('the script at the end of a partial', () => {
         expect(appendToPugPartial('', SCRIPT_LINE)).toEqual({ ok: false, reason: 'empty' });
     });
 });
+
+describe('a body tag whose attributes run over several lines', () => {
+    const LAYOUT = 'doctype html\nhtml\n  head\n    title Site\n  body(\n    class="site"\n    data-theme="light"\n  )\n    block content\n';
+
+    it('is one body, and the script is its last child', () => {
+        expect(countPugBodies(LAYOUT)).toBe(1);
+        expect(addScriptToPugBody(LAYOUT, 'script(async src="x.js")')).toEqual({ ok: true, text: `${LAYOUT.trimEnd()}\n    script(async src="x.js")\n` });
+    });
+
+    it('with no children yet gets the script one step below the tag, after the closing parenthesis', () => {
+        const empty = 'html\n  body(\n    class="site"\n  )\n';
+        expect(addScriptToPugBody(empty, 'script(async src="x.js")')).toEqual({ ok: true, text: 'html\n  body(\n    class="site"\n  )\n    script(async src="x.js")\n' });
+    });
+
+    it('is read to the end of its attributes through strings, nested parentheses and template literals', () => {
+        const tricky = [
+            'html',
+            '  body.page#top(',
+            '    class=classes(["site", dark ? "dark" : ""])',
+            '    data-label="a ) in a string"',
+            '    data-other=\'another ( one\'',
+            '    data-route=`${route(path)} )`',
+            '    onload="start()"',
+            '  )',
+            '    main',
+            '      h1 Home',
+            '',
+        ].join('\n');
+        expect(countPugBodies(tricky)).toBe(1);
+        const result = addScriptToPugBody(tricky, 'script(async src="x.js")');
+        expect(result).toEqual({ ok: true, text: `${tricky.trimEnd()}\n    script(async src="x.js")\n` });
+    });
+
+    it('still refuses a body with content after the tag, on whichever line the tag ends', () => {
+        expect(addScriptToPugBody('html\n  body(\n    class="site"\n  ) Hello\n', 'script(async src="x.js")')).toEqual({ ok: false, reason: 'body-line-has-content' });
+        expect(addScriptToPugBody('html\n  body(class="site") Hello\n', 'script(async src="x.js")')).toEqual({ ok: false, reason: 'body-line-has-content' });
+    });
+
+    it('does not hide the partials the page includes at the end of that body', () => {
+        expect(includesAtTheEndOfBody('html\n  body(\n    class="site"\n  )\n    h1 Home\n    include common/scripts\n')).toEqual(['common/scripts']);
+    });
+
+    it('leaves the lines of any other tag with such attributes out of the body\'s children', () => {
+        const page = 'html\n  body\n    a(\n      href="/"\n      class="home"\n    ) Home\n    include common/scripts\n';
+        expect(includesAtTheEndOfBody(page)).toEqual(['common/scripts']);
+        expect(addScriptToPugBody(page, 'script(async src="x.js")')).toEqual({ ok: true, text: `${page.trimEnd()}\n    script(async src="x.js")\n` });
+    });
+});

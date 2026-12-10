@@ -361,17 +361,35 @@ const RULE_PHRASES: Readonly<Record<Exclude<RuleName, 'html'>, string>> = {
     'express-pug': 'an Express app with Pug templates',
 };
 
+/** A project of another kind in a folder below the one the installer is run in. */
+export interface SeparateProject {
+    /** From the project's folder, with forward slashes. */
+    readonly folder: string;
+    /** "a separate Angular app". */
+    readonly what: string;
+    /**
+     * The guide for that kind, when the installer does not edit it (an Angular app, a generator's site): running
+     * the installer there would change nothing, so the person is sent to the guide instead. Absent for a kind the
+     * installer edits, where the installer is to be run in that folder.
+     */
+    readonly guide?: GuideSlug;
+    /** Set for a project that is not a website at all: there is nothing to install there. */
+    readonly notAWebsite?: true;
+}
+
 /**
  * What kind of project a folder with its own package.json is, when it is not a folder of plain pages: "an Angular
- * app", "an Astro site", "a site built with PostHTML". Null when its package.json only holds tooling (a style
- * compiler, a linter, a formatter, a dev server), or cannot be read: its pages are then plain pages like any others.
+ * app", "an Astro site", "a site built with PostHTML", with the guide for a kind the installer does not edit. Null
+ * when its package.json only holds tooling (a style compiler, a linter, a formatter, a dev server), or cannot be
+ * read: its pages are then plain pages like any others.
  */
-export function otherKindOfProject(folder: string): string | null {
+export function otherKindOfProject(folder: string): Omit<SeparateProject, 'folder'> | null {
     const reading = readProject(folder);
     if (!reading.ok) return null;
     const recognition = recognise(reading.project);
-    if (recognition.kind === 'named') return recognition.phrase;
-    return recognition.kind === 'rule' && recognition.rule !== 'html' ? RULE_PHRASES[recognition.rule] : null;
+    const separate = (phrase: string) => `a separate ${phrase.replace(/^an? /, '')}`;
+    if (recognition.kind === 'named') return recognition.notAWebsite ? { what: separate(recognition.phrase), notAWebsite: true } : { what: separate(recognition.phrase), guide: recognition.guide };
+    return recognition.kind === 'rule' && recognition.rule !== 'html' ? { what: separate(RULE_PHRASES[recognition.rule]) } : null;
 }
 
 /**
@@ -379,16 +397,16 @@ export function otherKindOfProject(folder: string): string | null {
  * app kept beside a server, a documentation site): each with what it is, "a separate Angular app". A folder whose
  * package.json only holds tooling is part of the project and is not one of them. Looks four folders deep.
  */
-export function separateProjectsBelow(folder: string): Array<{ folder: string; what: string }> {
+export function separateProjectsBelow(folder: string): SeparateProject[] {
     const manifests = listFiles(folder, '.', { depth: 4, keep: (name) => name === 'package.json', atMost: 200 })
         .filter((file) => file !== 'package.json')
         .sort((first, second) => (first.split('/').length - second.split('/').length) || first.localeCompare(second));
-    const found: Array<{ folder: string; what: string }> = [];
+    const found: SeparateProject[] = [];
     for (const manifest of manifests) {
         const below = path.posix.dirname(manifest);
         if (found.some((project) => below.startsWith(`${project.folder}/`))) continue;
-        const phrase = otherKindOfProject(path.join(folder, below));
-        if (phrase !== null) found.push({ folder: below, what: `a separate ${phrase.replace(/^an? /, '')}` });
+        const kind = otherKindOfProject(path.join(folder, below));
+        if (kind !== null) found.push({ folder: below, ...kind });
     }
     return found.sort((first, second) => first.folder.localeCompare(second.folder));
 }

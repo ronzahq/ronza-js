@@ -3,9 +3,12 @@ import { isFile, listFiles, readText } from './files.ts';
 import type { InstallValues } from './install-values.ts';
 import { addChatToLayout, addWidgetToEntry, chatComponentSource, rendersTheHtmlElement, styleOfSource } from './jsx.ts';
 import { generatorOfPage, hasABodyOfItsOwn, insertAboveClosingBody, isAGeneratorTemplate, isAnAmpPage, isAWholeDocument } from './markup.ts';
-import { htmlPages, MOST_HTML_PAGES, nextAppFolder, nextLayouts, otherKindOfProject, readProject, separateProjectsBelow, staticSiteGenerator, type RuleName } from './project.ts';
+import {
+    htmlPages, MOST_HTML_PAGES, nextAppFolder, nextLayouts, otherKindOfProject, readProject, separateProjectsBelow, staticSiteGenerator,
+    type RuleName, type SeparateProject,
+} from './project.ts';
 import { addScriptToPugBody, appendToPugPartial, countPugBodies, declaresPugBlocks, includesAtTheEndOfBody, pugExtendsTargets } from './pug.ts';
-import { isSensitivePage } from './sensitive.ts';
+import { whySensitive, whySensitiveByName } from './sensitive.ts';
 
 /**
  * The five rules. Each one works out the change for a project and writes nothing: the result is the list of files
@@ -42,7 +45,7 @@ export type RulePlan =
          * pages are not this website's plain pages: the folder is named once, with what it is ("a separate Angular
          * app"), and the installer is to be run there.
          */
-        readonly separateProjects: ReadonlyArray<{ readonly folder: string; readonly what: string }>;
+        readonly separateProjects: readonly SeparateProject[];
         /**
          * Set when the line goes into one file that many pages share (a partial that they include): the file, how
          * many pages include it, and out of how many.
@@ -60,10 +63,10 @@ export type RulePlan =
         readonly sharedPlaceRefused?: string;
         /**
          * Sign-in, payment and administrator pages (see `sensitive.ts`), and layouts or partials that mostly such
-         * pages use: left out of the plan and named under a heading of their own. Empty with
-         * `includeSensitivePages`.
+         * pages use: left out of the plan and named under a heading of their own, each with the reason ("it has a
+         * password field", "its name says sign-in"). Absent with `includeSensitivePages`.
          */
-        readonly sensitivePages?: readonly string[];
+        readonly sensitivePages?: ReadonlyArray<{ readonly path: string; readonly why: string }>;
         /**
          * Files in the plan that a few sign-in or payment pages share with the other pages: the line reaches those
          * pages too, and the plan says so. `of` is how many pages share the file.
@@ -77,11 +80,12 @@ export type RulePlan =
          * Set when the project has very few templates and a project of another kind in a folder below: the website
          * may be that project. A person is asked before anything is changed here.
          */
-        readonly websiteMayBe?: { readonly folder: string; readonly what: string; readonly templates: number };
+        readonly websiteMayBe?: SeparateProject & { readonly templates: number };
     }
     /** Several places fit and the rule cannot tell which is right: a person chooses. */
     | { readonly kind: 'choose'; readonly what: string; readonly candidates: readonly string[] }
-    | { readonly kind: 'does-not-apply'; readonly why: string };
+    /** `leftOut` is set when `why` names only the first of the pages that cannot be edited: all of them, for `--list-pages`. */
+    | { readonly kind: 'does-not-apply'; readonly why: string; readonly leftOut?: ReadonlyArray<{ readonly path: string; readonly why: string }> };
 
 export interface SharedPlace {
     readonly file: string;
@@ -96,15 +100,21 @@ export interface PlanOptions {
 
 type SharedWithSensitive = Array<{ file: string; sensitive: string[]; of: number }>;
 
+type SensitivePages = Array<{ path: string; why: string }>;
+
 /** Why a project in which every page is a sign-in, payment or administrator page gets no change. */
-function onlySensitivePages(pages: readonly string[]): string {
-    const named = pages.slice(0, 5).join(', ') + (pages.length > 5 ? ` and ${pages.length - 5} more` : '');
+function onlySensitivePages(pages: ReadonlyArray<{ readonly path: string; readonly why: string }>): string {
+    const named = pages.slice(0, 5).map((page) => `${page.path}: ${page.why}`).join('; ') + (pages.length > 5 ? `; and ${pages.length - 5} more` : '');
     return `The only pages here are sign-in, payment or administrator pages (${named}), which the installer leaves alone. To add the line to them, run again with --include-sensitive-pages.`;
 }
 
-/** More than half: a shared file that mostly sign-in, payment or administrator pages use is one of their files. */
-function areMostlySensitive(pages: readonly string[]): boolean {
-    return pages.filter(isSensitivePage).length * 2 > pages.length;
+/** The reason a layout or a partial is left alone when it is theirs: more than half of the pages that use it are such pages. */
+const MOSTLY_SENSITIVE_PAGES = 'most of the pages that use it are sign-in, payment or administrator pages';
+
+/** Where a person goes for a separate project, said in a sentence of its own: the installer for a kind it edits, otherwise nothing it can do. */
+function whereASeparateProjectGoes(project: SeparateProject): string {
+    if (project.notAWebsite) return `${project.folder} is ${project.what}, not a website.`;
+    return project.guide === undefined ? `${project.folder}: ${project.what}; run the installer in that folder.` : `${project.folder} is ${project.what}, which the installer does not edit.`;
 }
 
 const REACT_PACKAGE = '@ronza.ai/react';
@@ -157,14 +167,17 @@ function planHtml(folder: string, values: InstallValues, options: PlanOptions): 
     // A folder below with a package.json of its own is judged by that package.json. A project of another kind (a
     // React app, an Astro site) keeps its pages to itself, and is named once. One that only holds tooling (a style
     // compiler, a formatter) is part of this website, and its pages are plain pages like any others.
-    const judged = new Map<string, string | null>();
-    function separateProjectHolding(file: string): { folder: string; what: string } | null {
+    const judged = new Map<string, SeparateProject | null>();
+    function separateProjectHolding(file: string): SeparateProject | null {
         const parts = file.split('/');
         for (let depth = 1; depth < parts.length; depth += 1) {
             const below = parts.slice(0, depth).join('/');
-            if (!judged.has(below)) judged.set(below, isFile(path.join(folder, below, 'package.json')) ? otherKindOfProject(path.join(folder, below)) : null);
-            const phrase = judged.get(below);
-            if (phrase) return { folder: below, what: `a separate ${phrase.replace(/^an? /, '')}` };
+            if (!judged.has(below)) {
+                const kind = isFile(path.join(folder, below, 'package.json')) ? otherKindOfProject(path.join(folder, below)) : null;
+                judged.set(below, kind === null ? null : { folder: below, ...kind });
+            }
+            const project = judged.get(below);
+            if (project) return project;
         }
         return null;
     }
@@ -172,9 +185,9 @@ function planHtml(folder: string, values: InstallValues, options: PlanOptions): 
     const changes: FileChange[] = [];
     const leftOut: Array<{ path: string; why: string }> = [];
     const pastTheLimit: Array<{ path: string; why: string }> = [];
-    const separateProjects = new Map<string, string>();
+    const separateProjects = new Map<string, SeparateProject>();
     const notPicked: Array<{ path: string; why: string }> = [];
-    const sensitivePages: string[] = [];
+    const sensitivePages: SensitivePages = [];
     const generated = new Map<string, string[]>();
     let templates = 0;
     for (const file of files) {
@@ -186,7 +199,7 @@ function planHtml(folder: string, values: InstallValues, options: PlanOptions): 
         }
         if (!isAWholeDocument(before)) continue;
         if (separate !== null) {
-            separateProjects.set(separate.folder, separate.what);
+            separateProjects.set(separate.folder, separate);
             continue;
         }
         if (isShownInAFrame(file)) {
@@ -198,8 +211,9 @@ function planHtml(folder: string, values: InstallValues, options: PlanOptions): 
             generated.set(generator, [...(generated.get(generator) ?? []), file]);
             continue;
         }
-        if (!options.includeSensitivePages && isSensitivePage(file)) {
-            sensitivePages.push(file);
+        const sensitive = options.includeSensitivePages ? null : whySensitive(file, before);
+        if (sensitive !== null) {
+            sensitivePages.push({ path: file, why: sensitive });
             continue;
         }
         if (isAnAmpPage(before)) {
@@ -219,10 +233,10 @@ function planHtml(folder: string, values: InstallValues, options: PlanOptions): 
         if (result.ok) changes.push({ path: file, before, after: result.text });
         else leftOut.push({ path: file, why: WHY_NOT_ONE_BODY[result.reason] });
     }
-    const separate = [...separateProjects].map(([below, what]) => ({ folder: below, what })).sort((first, second) => first.folder.localeCompare(second.folder));
+    const separate = [...separateProjects.values()].sort((first, second) => first.folder.localeCompare(second.folder));
     const generatedPages = [...generated].map(([generator, pages]) => ({ generator, pages })).sort((first, second) => (second.pages.length - first.pages.length) || first.generator.localeCompare(second.generator));
     if (changes.length === 0) {
-        const elsewhere = separate.map((project) => `${project.folder}: ${project.what}; run the installer in that folder.`).join(' ');
+        const elsewhere = separate.map(whereASeparateProjectGoes).join(' ');
         if (leftOut.length === 0 && (generatedPages.length > 0 || sensitivePages.length > 0)) {
             // Nothing a person wrote is left to change: say what the pages are, and where the line belongs instead.
             const count = generatedPages.reduce((sum, group) => sum + group.pages.length, 0);
@@ -235,9 +249,9 @@ function planHtml(folder: string, values: InstallValues, options: PlanOptions): 
         }
         const named = leftOut.slice(0, 10).map((file) => `${file.path}: ${file.why}`).join('; ') + (leftOut.length > 10 ? `; and ${leftOut.length - 10} more` : '');
         if (templates === leftOut.length) {
-            return { kind: 'does-not-apply', why: `The pages here are templates of a site generator, not plain pages: the line belongs in the layout every page shares (${named}).${elsewhere === '' ? '' : ` ${elsewhere}`}` };
+            return { kind: 'does-not-apply', why: `The pages here are templates of a site generator, not plain pages: the line belongs in the layout every page shares (${named}).${elsewhere === '' ? '' : ` ${elsewhere}`}`, leftOut };
         }
-        return { kind: 'does-not-apply', why: `No page can be edited safely (${named}).${elsewhere === '' ? '' : ` ${elsewhere}`}` };
+        return { kind: 'does-not-apply', why: `No page can be edited safely (${named}).${elsewhere === '' ? '' : ` ${elsewhere}`}`, leftOut };
     }
     return {
         kind: 'changes', changes, packageName: null, leftOut: [...leftOut, ...pastTheLimit], notPicked, separateProjects: separate,
@@ -271,20 +285,27 @@ function viteEntryFile(folder: string): string | null {
 /** Folders an app keeps its screens in. A component elsewhere (`components/ui/card.tsx`) is a piece of a screen, not one. */
 const SCREEN_FOLDERS = new Set(['pages', 'routes', 'views', 'screens']);
 
-/** The screens of a React app whose names say they are sign-in, payment or administrator screens: files in a folder of screens under `src`. */
+/**
+ * The screens of a React app that are sign-in, payment or administrator screens, by the rule of `sensitive.ts`
+ * (a name that leaves no doubt, or a password or payment field in the file). Only files that are screens count:
+ * components (`.tsx`, `.jsx`) in a folder of screens under `src`, and not in a `components` folder below it. Data
+ * and helpers beside a screen (`data.ts`) and components of screens (`card-header.tsx`) are not screens.
+ */
 function sensitiveScreensOfReact(folder: string): string[] {
-    return listFiles(folder, 'src', { depth: 8, keep: (name) => /\.(tsx|jsx|ts|js)$/.test(name) && !/\.(test|spec|stories|d)\.[jt]sx?$/.test(name), atMost: 3000 }).filter((file) => {
+    return listFiles(folder, 'src', { depth: 8, keep: (name) => /\.(tsx|jsx)$/.test(name) && !/\.(test|spec|stories)\.[jt]sx$/.test(name), atMost: 3000 }).filter((file) => {
         const names = file.split('/');
         const screens = names.findIndex((name) => SCREEN_FOLDERS.has(name));
-        return screens !== -1 && screens < names.length - 1 && isSensitivePage(names.slice(screens + 1).join('/'));
+        if (screens === -1 || screens === names.length - 1 || names.slice(screens + 1, -1).includes('components')) return false;
+        return whySensitive(names.slice(screens + 1).join('/'), readText(path.join(folder, file))) !== null;
     });
 }
 
-/** The same for a Next.js app: the page files of its app folder, by the route they are in. */
+/** The same for a Next.js app: the page files of its app folder, by the route they are in or by what the page file holds. */
 function sensitiveScreensOfNext(folder: string): string[] {
     const appFolder = nextAppFolder(folder);
     if (appFolder === null) return [];
-    return listFiles(folder, appFolder, { depth: 10, keep: (name) => /^page\.(tsx|jsx|js|ts|mdx|md)$/.test(name), atMost: 3000 }).filter((file) => isSensitivePage(file.slice(appFolder.length + 1)));
+    return listFiles(folder, appFolder, { depth: 10, keep: (name) => /^page\.(tsx|jsx|js|ts|mdx|md)$/.test(name), atMost: 3000 })
+        .filter((file) => whySensitive(file.slice(appFolder.length + 1), readText(path.join(folder, file))) !== null);
 }
 
 /** Vite and React: the package, and the widget rendered once in the entry file, beside the root component. */
@@ -431,8 +452,9 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
     const changes: FileChange[] = [];
     const leftOut: Array<{ path: string; why: string }> = [];
     const notPicked: Array<{ path: string; why: string }> = [];
-    const sensitivePages: string[] = [];
+    const sensitivePages: SensitivePages = [];
     const sharedWithSensitive: SharedWithSensitive = [];
+    const isSensitive = (page: string) => !options.includeSensitivePages && whySensitive(page, sources.get(page) ?? null) !== null;
     for (const file of files) {
         const before = sources.get(file);
         if (before === undefined) {
@@ -445,9 +467,10 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
             continue;
         }
         const itsPages = pagesOf.get(file) ?? [];
-        const sensitive = options.includeSensitivePages ? [] : itsPages.filter(isSensitivePage);
-        if (!options.includeSensitivePages && (isSensitivePage(file) || areMostlySensitive(itsPages))) {
-            sensitivePages.push(file);
+        const sensitive = itsPages.filter(isSensitive);
+        const why = options.includeSensitivePages ? null : whySensitive(file, before) ?? (sensitive.length * 2 > itsPages.length ? MOSTLY_SENSITIVE_PAGES : null);
+        if (why !== null) {
+            sensitivePages.push({ path: file, why });
             continue;
         }
         const result = insertAboveClosingBody(before, line, { astro: true });
@@ -545,9 +568,8 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
     }
     const withBody = templates.filter((template) => sources.has(template) && countPugBodies(sources.get(template) ?? '') > 0);
     if (withBody.length === 0) return { kind: 'does-not-apply', why: 'No .pug template has a body tag.' };
-    const websiteMayBe = separateProjects.length > 0 && templates.length <= FEWEST_TEMPLATES_OF_A_WEBSITE
-        ? { websiteMayBe: { folder: separateProjects[0].folder, what: separateProjects[0].what, templates: templates.length } }
-        : {};
+    const otherWebsite = separateProjects.find((project) => !project.notAWebsite);
+    const websiteMayBe = otherWebsite !== undefined && templates.length <= FEWEST_TEMPLATES_OF_A_WEBSITE ? { websiteMayBe: { ...otherWebsite, templates: templates.length } } : {};
 
     // The pages that end up in each layout: every template that nothing extends, followed up through what it extends.
     const pagesOfLayout = new Map<string, string[]>();
@@ -575,12 +597,24 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
     }
 
     // Sign-in, payment and administrator pages, and the layouts that are mostly theirs, are set apart first.
-    const isSensitive = (template: string) => !includeSensitive && isSensitivePage(template);
-    const isASensitiveLayout = (layout: string) => !includeSensitive && (isSensitivePage(layout) || areMostlySensitive(pagesOfLayout.get(layout) ?? []));
-    const layouts = allLayouts.filter((layout) => !isASensitiveLayout(layout));
+    // A page is one by its name or by what is in it; a layout also when most of the pages that reach it are.
+    const reasons = new Map<string, string | null>();
+    function whyOf(template: string): string | null {
+        if (includeSensitive) return null;
+        if (!reasons.has(template)) reasons.set(template, whySensitive(template, sources.get(template) ?? null));
+        return reasons.get(template) ?? null;
+    }
+    const isSensitive = (template: string) => whyOf(template) !== null;
+    const areMostlySensitive = (those: readonly string[]) => !includeSensitive && those.filter(isSensitive).length * 2 > those.length;
+    const whyOfLayout = (layout: string) => whyOf(layout) ?? (areMostlySensitive(pagesOfLayout.get(layout) ?? []) ? MOSTLY_SENSITIVE_PAGES : null);
+    const whyOfDocument = (template: string) => (allLayouts.includes(template) ? whyOfLayout(template) : whyOf(template));
+    const layouts = allLayouts.filter((layout) => whyOfLayout(layout) === null);
     const pages = allPages.filter((page) => !isSensitive(page));
-    const sensitiveDocuments = [...allLayouts.filter(isASensitiveLayout), ...allPages.filter(isSensitive)].sort();
-    const sensitiveOfLayout = (layout: string) => (includeSensitive ? [] : (pagesOfLayout.get(layout) ?? []).filter(isSensitivePage));
+    const sensitiveDocuments: SensitivePages = [...allLayouts, ...allPages].sort().flatMap((template) => {
+        const why = whyOfDocument(template);
+        return why === null ? [] : [{ path: template, why }];
+    });
+    const sensitiveOfLayout = (layout: string) => (pagesOfLayout.get(layout) ?? []).filter(isSensitive);
 
     // 1. Do most pages come from a layout? Then the layouts carry the website, as before.
     const layoutsCarryTheWebsite = allLayouts.length > 0 && pagesFromALayout >= SHARE_OF_PAGES_FOR_ONE_PLACE * (allPages.length + pagesFromALayout);
@@ -593,7 +627,7 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
         for (const partial of included) includers.set(partial, [...(includers.get(partial) ?? []), template]);
     }
     const byPages = [...includers].sort((first, second) => (second[1].length - first[1].length) || first[0].localeCompare(second[0]));
-    const isTheirs = (partialPages: readonly string[]) => !includeSensitive && areMostlySensitive(partialPages);
+    const isTheirs = (partialPages: readonly string[]) => areMostlySensitive(partialPages);
     const most = byPages.find(([, partialPages]) => !isTheirs(partialPages));
     let bestSharedPlace: SharedPlace | undefined;
     let sharedPlaceRefused: string | undefined;
@@ -611,16 +645,18 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
             // The pages the partial does not reach, each in the group of the shared partial it includes most. A
             // partial of sign-in or administrator pages is no group: it is never offered.
             const covered = new Set(itsPages);
-            const mayBeOffered = ([other, otherPages]: [string, string[]]) => other !== partial && otherPages.length >= 2 && !isTheirs(otherPages) && !isSensitive(other);
+            // (A partial is judged by its pages and by its own name; what is in it is scripts, not a page.)
+            const mayBeOffered = ([other, otherPages]: [string, string[]]) => other !== partial && otherPages.length >= 2 && !isTheirs(otherPages)
+                && (includeSensitive || whySensitiveByName(other) === null);
             const groups = new Map<string, string[]>();
             const sensitiveOfGroup = new Map<string, string[]>();
             const withNone: string[] = [];
-            const sensitivePages: string[] = [];
+            const sensitivePages: SensitivePages = [];
             for (const template of documents.filter((document) => !covered.has(document))) {
                 const shared = byPages.find((entry) => mayBeOffered(entry) && entry[1].includes(template));
-                const itIsSensitive = allLayouts.includes(template) ? isASensitiveLayout(template) : isSensitive(template);
-                if (itIsSensitive && shared && chosen?.includes(shared[0])) sensitiveOfGroup.set(shared[0], [...(sensitiveOfGroup.get(shared[0]) ?? []), template]);
-                else if (itIsSensitive) sensitivePages.push(template);
+                const why = whyOfDocument(template);
+                if (why !== null && shared && chosen?.includes(shared[0])) sensitiveOfGroup.set(shared[0], [...(sensitiveOfGroup.get(shared[0]) ?? []), template]);
+                else if (why !== null) sensitivePages.push({ path: template, why });
                 else if (shared) groups.set(shared[0], [...(groups.get(shared[0]) ?? []), template]);
                 else withNone.push(template);
             }
@@ -634,14 +670,14 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
                     if (sensitiveInOther.length > 0) sharedWithSensitive.push({ file: other, sensitive: sensitiveInOther, of: otherPages.length + sensitiveInOther.length });
                 } else {
                     otherPlaces.push({ partial: other, pages: otherPages, canAdd: otherAppended.ok });
-                    sensitivePages.push(...(sensitiveOfGroup.get(other) ?? []));
+                    for (const template of sensitiveOfGroup.get(other) ?? []) sensitivePages.push({ path: template, why: whyOfDocument(template) ?? MOSTLY_SENSITIVE_PAGES });
                 }
             }
             if (withNone.length > 0) otherPlaces.push({ partial: null, pages: withNone, canAdd: false });
             changes.sort((first, second) => first.path.localeCompare(second.path));
             return {
                 kind: 'changes', changes, packageName: null, leftOut: [], notPicked, separateProjects, sharedPlace: place, otherPlaces,
-                ...(sensitivePages.length > 0 ? { sensitivePages: sensitivePages.sort() } : {}),
+                ...(sensitivePages.length > 0 ? { sensitivePages: sensitivePages.sort((first, second) => first.path.localeCompare(second.path)) } : {}),
                 ...(sharedWithSensitive.length > 0 ? { sharedWithSensitive } : {}),
                 ...websiteMayBe,
             };

@@ -64,8 +64,9 @@ several places fit (two layouts, say), it lists them and asks.
 No page is passed over in silence. A page the installer cannot edit safely (two closing body tags, say) is named
 with the reason before you say yes, the question becomes "The agent would be added to 5 of 7 pages. Add it to
 these 5 anyway?", and the pages left out are listed again as the last thing it prints. A folder below the
-project that is a project of another kind (an app kept beside the website) is named too, with a note to run the
-installer in that folder; a folder whose `package.json` only holds tooling is part of the website. When an Express
+project that is a project of another kind (an app kept beside the website) is named too: with a note to run the
+installer in that folder when it is a kind the installer edits, otherwise with the address of the guide for that
+kind. A folder whose `package.json` only holds tooling is part of the website. When an Express
 and Pug project has three templates or fewer beside such a folder, the website may be that other project: the
 installer says so and asks before it changes anything here (with no terminal it changes nothing).
 
@@ -87,17 +88,27 @@ is named and not edited.
 
 A chat agent's script should not run on a page that shows passwords, payment details or other people's data
 unless you decide that it should. So the installer leaves such pages out of its plan and names them under their
-own heading. It tells them by their path: a whole word of a folder or file name such as `login`, `sign-in`,
-`signup`, `register`, `password`, `reset`, `forgot`, `2fa`, `otp`, `verify`, `checkout`, `payment`, `pay`, `card`,
-`billing`, `invoice`, `subscription`, `admin`, `administrator`, `superuser`, `impersonate` or `backend`, and
-`dashboard` or `account` as the name of a folder. `reset_password.pug` is one; `cardboard.html` is not. A wrong
-guess costs nothing: the page is named, and you can add the line to it by hand.
+own heading, each with the reason. A page is one of them by what it is:
+
+- by what is in it, whatever it is called: a password field, a payment card field (`autocomplete="cc-number"`, or
+  a field named for the card's number or security code) or a one-time-code field. A home page that holds the
+  login form is a sign-in page ("it has a password field");
+- by a name that leaves no doubt, as a whole word of a folder or file name: `login`, `signin`, `sign-in`, `logout`,
+  `signup`, `register`, `registration`, `2fa`, `mfa`, `otp`, `reset-password`, `forgot-password`,
+  `change-password`, `checkout`, `admin`, `administrator`, `superuser`, `impersonate`, `backend` ("its name says
+  sign-in").
+
+Words that ordinary pages have too (`password`, `card`, `payment`, `billing`, `subscription`, `account`,
+`dashboard`, `verify`) do not decide by themselves: `password-generator/index.html` and `css-cookbook/card.html`
+are ordinary pages unless such a field is in them. A wrong guess costs nothing: the page is named, and you can add
+the line to it by hand.
 
 A layout or partial that mostly such pages use is not offered at all. One that a few of them share with the rest
 of the website is used, and the plan names those pages: the line will be on them too, because they share the file.
 `--include-sensitive-pages` switches all of this off. With React and Next.js the agent is rendered once for the
-whole app, so the plan names the app's sign-in, payment and administrator screens and says how to keep the
-launcher off one: `Ronza('hide')` there, or render the agent only in the public part of the app.
+whole app, so the plan names the app's sign-in, payment and administrator screens (route and page files, by the
+same rule) and says how to keep the launcher off one: `Ronza('hide')` there, or render the agent only in the
+public part of the app.
 
 ### Large projects
 
@@ -120,8 +131,9 @@ A website that sends a Content Security Policy blocks the agent until the policy
 a policy in the project (helmet in any file of a server, a `Content-Security-Policy` header set in server code, in
 `next.config` or a Next.js middleware, or in a host's headers file, a meta tag) and, when it finds one that does
 not name both, says so with the file and the line, before the yes and again at the end. A header set on one route
-is reported as "on some pages". A policy that restricts neither scripts nor frames (`frame-ancestors` alone) is
-not reported. It never changes the policy: add the two addresses there yourself.
+is reported as "on some pages". Only a policy that is being set counts: text that merely looks like one (a list of
+example headers) does not, nor does `helmet()` with no word about a policy in a helmet older than version 4, which
+sent none. A policy that restricts neither scripts nor frames (`frame-ancestors` alone) is not reported. It never changes the policy: add the two addresses there yourself.
 
 ### Replacing the agent
 

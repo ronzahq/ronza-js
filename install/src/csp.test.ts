@@ -131,3 +131,47 @@ describe('a Content Security Policy, where real projects keep it', () => {
         expect(findContentSecurityPolicy(projectWith({ 'app.js': onlyAncestors('') }))).toEqual({ file: 'app.js', line: 1 });
     });
 });
+
+describe('what is not a Content Security Policy being set', () => {
+    const packageWith = (helmet: string) => JSON.stringify({ name: 'site', dependencies: { express: '^4.16.0', helmet } });
+    const BARE = 'const express = require("express");\nconst helmet = require("helmet");\n\nconst app = express();\napp.use(helmet());\n';
+
+    it('helmet called with no word about a policy sends one only from version 4', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('^3.11.0'), 'app.js': BARE }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('~2.3.0'), 'app.js': BARE }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('^4.0.0'), 'app.js': BARE }))).toEqual({ file: 'app.js', line: 5 });
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('^7.1.0'), 'app.js': BARE }))).toEqual({ file: 'app.js', line: 5 });
+        // A version that cannot be read is taken for a current one.
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('latest'), 'app.js': BARE }))).toEqual({ file: 'app.js', line: 5 });
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': BARE }))).toEqual({ file: 'app.js', line: 5 });
+    });
+
+    it('an old helmet that is asked for a policy still sends one', () => {
+        const asked = BARE.replace('app.use(helmet());', 'app.use(helmet());\napp.use(helmet.contentSecurityPolicy({ directives: { scriptSrc: ["\'self\'"] } }));');
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('^3.11.0'), 'app.js': asked }))).toEqual({ file: 'app.js', line: 6 });
+        const option = BARE.replace('helmet()', 'helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["\'self\'"] } } })');
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('^3.11.0'), 'app.js': option }))).toEqual({ file: 'app.js', line: 5 });
+        // Before version 5 helmet sends the directives it is given and no more.
+        const ancestors = 'app.use(helmet.contentSecurityPolicy({ directives: { frameAncestors: ["\'none\'"] } }));\n';
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('^3.11.0'), 'app.js': ancestors }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('^4.6.0'), 'app.js': ancestors }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': packageWith('^7.1.0'), 'app.js': ancestors }))).toEqual({ file: 'app.js', line: 1 });
+    });
+
+    it('text that looks like a policy, in a list of examples or other data, is not one', () => {
+        const component = '---\nconst rows = [\n  ["hsts", "max-age=63072000", "good"],\n  ["csp", "default-src \'self\'", "good"],\n];\n---\n<ul>{rows.map((row) => <li>{row[0]}: {row[1]}</li>)}</ul>\n';
+        expect(findContentSecurityPolicy(projectWith({ 'package.json': '{"dependencies":{"astro":"^5.0.0"}}', 'src/components/HeaderList.astro': component }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'src/data/examples.ts': 'export const examples = [\n    ["Content-Security-Policy", "default-src \'self\'; script-src \'self\'"],\n];\n' }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'src/components/Docs.tsx': 'export function Docs() {\n    return <code>{"Content-Security-Policy: script-src \'self\'"}</code>;\n}\n' }))).toBeNull();
+        expect(findContentSecurityPolicy(projectWith({ 'blog/post.html': '<html><body><pre>Content-Security-Policy: default-src \'self\'</pre></body></html>\n' }))).toBeNull();
+    });
+
+    it('a header that only reports is not one that blocks', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': 'app.use((request, response, next) => {\n    response.setHeader(\'Content-Security-Policy-Report-Only\', "script-src \'self\'");\n    next();\n});\n' }))).toBeNull();
+    });
+
+    it('a header whose value is written in another file is still one', () => {
+        expect(findContentSecurityPolicy(projectWith({ 'app.js': 'const policy = require("./policy");\napp.use((request, response, next) => {\n    response.setHeader("Content-Security-Policy", policy);\n    next();\n});\n' }))).toEqual({ file: 'app.js', line: 3 });
+        expect(findContentSecurityPolicy(projectWith({ 'worker.js': 'export default {\n    fetch() {\n        return new Response("", { headers: { "Content-Security-Policy": "script-src \'self\'" } });\n    },\n};\n' }))).toEqual({ file: 'worker.js', line: 3 });
+    });
+});

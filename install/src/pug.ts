@@ -2,7 +2,8 @@ import { lineEndingOf } from './text.ts';
 
 /**
  * The script tag in a Pug layout: the last child of `body`, with the indentation the file already uses. Pug is read
- * line by line, which is how Pug itself is written: one tag a line, nesting by indentation.
+ * line by line, which is how Pug itself is written: one tag a line, nesting by indentation. The one exception is a
+ * tag whose attributes run over several lines, which is read to the end of its attribute list.
  */
 export type PugBodyResult =
     | { readonly ok: true; readonly text: string }
@@ -18,29 +19,120 @@ interface PugLine {
 }
 
 const COMMENT_LINE = /^\/\//;
+/** How a tag starts: its name, classes and ids, in any mix (`body`, `.card`, `a.link#home`). */
+const TAG_START = /^(?:[A-Za-z][\w:-]*)?(?:[.#][\w-]+)*/;
+/** Words that start a line and are not tags, though parentheses may follow them (`if (user)`). */
+const KEYWORD = /^(?:if|else|unless|while|each|for|case|when|default|mixin|include|extends|block|append|prepend|doctype)(?![\w-])/;
+
+/**
+ * Where the attribute list that opens at `open` (a parenthesis) ends in `text`: the position after its closing
+ * parenthesis, or -1 when it does not close. The list is read as code: a parenthesis inside a string, or inside a
+ * template literal, does not count, and parentheses and braces nest.
+ */
+function endOfAttributes(text: string, open: number): number {
+    let depth = 0;
+    const inside: string[] = [];
+    for (let index = open; index < text.length; index += 1) {
+        const character = text[index];
+        const top = inside[inside.length - 1];
+        if (top === '"' || top === '\'') {
+            if (character === '\\') index += 1;
+            else if (character === top) inside.pop();
+        } else if (top === '`') {
+            if (character === '\\') index += 1;
+            else if (character === '`') inside.pop();
+            else if (character === '$' && text[index + 1] === '{') {
+                inside.push('{');
+                index += 1;
+            }
+        } else if (character === '"' || character === '\'' || character === '`' || character === '{') {
+            inside.push(character);
+        } else if (character === '}') {
+            if (top === '{') inside.pop();
+        } else if (character === '(') {
+            depth += 1;
+        } else if (character === ')') {
+            depth -= 1;
+            if (depth === 0 && inside.length === 0) return index + 1;
+        }
+    }
+    return -1;
+}
+
+/**
+ * What follows a tag on its line, after its name, classes, ids and attribute lists (`&attributes(...)` too): the
+ * empty string for a tag alone, `.` for one that starts a block of plain text, ` Hello` for one with text. Null when
+ * the content is not a tag, or an attribute list in it is not closed.
+ */
+function restAfterTag(content: string): string | null {
+    if (KEYWORD.test(content)) return null;
+    let position = TAG_START.exec(content)?.[0].length ?? 0;
+    for (;;) {
+        if (content.startsWith('&attributes(', position)) position += '&attributes'.length;
+        if (content[position] === '(') {
+            const end = endOfAttributes(content, position);
+            if (end === -1) return null;
+            position = end;
+        }
+        const more = /^(?:[.#][\w-]+)+/.exec(content.slice(position));
+        if (more) position += more[0].length;
+        else if (content[position] !== '(' && !content.startsWith('&attributes(', position)) break;
+    }
+    return position === 0 ? null : content.slice(position);
+}
+
 /** A tag that ends in a dot starts a block of plain text: `script.`, `p.lead.`, `style(type="text/css").`. */
-const TEXT_BLOCK_OPENER = /^(?:[A-Za-z][\w:-]*)?(?:[.#][\w-]+)*(?:\(.*\))?\.$/;
+function opensATextBlock(content: string): boolean {
+    return content === '.' || restAfterTag(content) === '.';
+}
+
 /** `body`, with or without classes, an id or attributes. */
 const BODY_TAG = /^body(?![\w-])/;
-/** The same with nothing after it on the line, so that its children are the lines below. */
-const BODY_TAG_ALONE = /^body(?:[.#][\w-]+)*(?:\((?:[^()]|\([^()]*\))*\))?(?:[.#][\w-]+)*$/;
 
+/** The same with nothing after it, so that its children are the lines below. */
+function isBodyTagAlone(content: string): boolean {
+    return BODY_TAG.test(content) && restAfterTag(content) === '';
+}
+
+/**
+ * The template's lines. A tag whose attribute list runs over several lines is one line here, from the tag to the
+ * end of the line that closes the list: that is how Pug reads it, and the lines of attributes in between are not
+ * tags or children of anything.
+ */
 function linesOf(source: string): PugLine[] {
     const lines: PugLine[] = [];
     let insideTextDeeperThan: number | null = null;
     let offset = 0;
-    for (const rawLine of source.split('\n')) {
-        const text = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const rawLines = source.split('\n');
+    for (let number = 0; number < rawLines.length; number += 1) {
+        const rawLine = rawLines[number];
+        const start = offset;
+        let text = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+        offset += rawLine.length + 1;
         const indentation = /^[ \t]*/.exec(text)?.[0] ?? '';
-        const content = text.slice(indentation.length).trimEnd();
+        let content = text.slice(indentation.length).trimEnd();
         let insideText = false;
         if (content !== '') {
             if (insideTextDeeperThan !== null && indentation.length > insideTextDeeperThan) insideText = true;
             else insideTextDeeperThan = null;
-            if (!insideText && (COMMENT_LINE.test(content) || TEXT_BLOCK_OPENER.test(content))) insideTextDeeperThan = indentation.length;
+            if (!insideText && !COMMENT_LINE.test(content) && !KEYWORD.test(content)) {
+                // An attribute list that opens on this line and closes on a later one: the tag is all of those lines.
+                const opensAt = (TAG_START.exec(content)?.[0].length ?? 0);
+                if (content[opensAt] === '(' && endOfAttributes(content, opensAt) === -1) {
+                    const closesAt = endOfAttributes(source, start + indentation.length + opensAt);
+                    if (closesAt !== -1) {
+                        while (offset < closesAt && number + 1 < rawLines.length) {
+                            number += 1;
+                            offset += rawLines[number].length + 1;
+                        }
+                        text = source.slice(start, Math.min(offset - 1, source.length)).replace(/\r$/, '');
+                        content = text.slice(indentation.length).trimEnd();
+                    }
+                }
+            }
+            if (!insideText && (COMMENT_LINE.test(content) || opensATextBlock(content))) insideTextDeeperThan = indentation.length;
         }
-        lines.push({ start: offset, end: offset + text.length, indentation, content, insideText });
-        offset += rawLine.length + 1;
+        lines.push({ start, end: start + text.length, indentation, content, insideText });
     }
     return lines;
 }
@@ -85,7 +177,7 @@ export function addScriptToPugBody(source: string, scriptLine: string): PugBodyR
 
     const bodyIndex = bodies[0];
     const body = lines[bodyIndex];
-    if (!BODY_TAG_ALONE.test(body.content)) return { ok: false, reason: 'body-line-has-content' };
+    if (!isBodyTagAlone(body.content)) return { ok: false, reason: 'body-line-has-content' };
 
     // The children of body: the lines below it that are indented deeper, up to the first line that is not.
     let firstChild: PugLine | null = null;
@@ -105,7 +197,7 @@ export function addScriptToPugBody(source: string, scriptLine: string): PugBodyR
 /** The direct children of the template's one body: the lines one step below it, not what is nested in them. */
 function childrenOfBody(lines: readonly PugLine[]): PugLine[] {
     const bodies = bodyLines(lines);
-    if (bodies.length !== 1 || !BODY_TAG_ALONE.test(lines[bodies[0]].content)) return [];
+    if (bodies.length !== 1 || !isBodyTagAlone(lines[bodies[0]].content)) return [];
     const body = lines[bodies[0]];
     const block: PugLine[] = [];
     for (const line of lines.slice(bodies[0] + 1)) {

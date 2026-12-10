@@ -1,31 +1,40 @@
 /**
- * Pages that show passwords, payment details or other people's data, told by their names.
+ * Sign-in, payment and administrator pages: pages that show passwords, payment details or other people's data.
  *
  * A chat agent's script should not run on such a page unless the person who owns the website decides that it
- * should, so the installer leaves these pages out of its plan and names them. The guess is made from the path alone
- * and it is allowed to be wrong: a page that is left out by mistake costs nothing, because it is named in the plan
- * and the person can add the line to it by hand (or run again with `--include-sensitive-pages`). A page that got
- * the script by mistake would be the costly one.
+ * should, so the installer leaves these pages out of its plan and names them, each with the reason. The whole rule
+ * is in this file. A page is one of them by what it IS:
  *
- * The one list of words is here. A word counts only as a whole part of a name: a path is split at `/`, and each
- * name at `_`, `-`, `.`, any other character that is not a letter or a digit, and where a capital letter starts a
- * new word (`resetPassword`). So `reset_password.pug`, `frontend_login.pug` and `account/update_card_details.pug`
- * are such pages, and `cardboard.html`, `discard.html`, `resetting-style.html` and `passwordless-guide.html` are
- * not: a longer word that only contains one of these is another word.
+ *   1. What is in it, whatever it is called. A password field, a payment card field or a one-time-code field makes
+ *      a page a sign-in or payment page: a home page that holds the login form is one.
+ *   2. A name that leaves no doubt (`STRONG_WORDS` below, and pairs such as `reset-password`), as a whole part of
+ *      a folder or file name. A path is split at `/`, and each name at `_`, `-`, `.`, any other character that is
+ *      not a letter or a digit, and where a capital letter starts a new word (`resetPassword`). So `login.html`,
+ *      `frontend_login.pug` and `admin/users.html` are such pages, and `designing.html` is not.
+ *
+ * Words that ordinary pages have in their names too are deliberately NOT in the list: password, passwd, reset,
+ * forgot, verify, card, pay, payment, payments, billing, invoice, invoices, subscription, account, dashboard. A page
+ * called `password-generator/index.html`, `css-cookbook/card.html` or `landing/subscription.astro` is a demo or a
+ * marketing page far more often than a payment page. Such a page is left out only when rule 1 finds a field in it,
+ * and then the field is the reason.
+ *
+ * The guess is allowed to be wrong in one direction: a page left out by mistake costs nothing, because it is named
+ * in the plan with its reason and the person can add the line by hand (or run again with
+ * `--include-sensitive-pages`). A page that got the script by mistake would be the costly one.
  */
 
-/** Signing in and out, signing up, passwords and second factors; paying; and the screens of people who run the website. */
-const SENSITIVE_WORDS: ReadonlySet<string> = new Set([
-    'login', 'signin', 'logout', 'signup', 'register', 'registration', 'password', 'passwd', 'reset', 'forgot', '2fa', 'mfa', 'otp', 'verify',
-    'checkout', 'payment', 'payments', 'pay', 'card', 'billing', 'invoice', 'invoices', 'subscription',
-    'admin', 'administrator', 'superuser', 'superusers', 'impersonate', 'backend',
+/** What a page is said to be, for each word that says it by itself. */
+const STRONG_WORDS: ReadonlyMap<string, string> = new Map([
+    ...['login', 'signin', 'logout', 'signup', 'register', 'registration', '2fa', 'mfa', 'otp'].map((word) => [word, 'sign-in'] as const),
+    ['checkout', 'checkout'],
+    ...['admin', 'administrator', 'superuser', 'superusers', 'impersonate', 'backend'].map((word) => [word, 'administrator'] as const),
 ]);
 
-/** Words that are too common in the names of ordinary pages (`account.html` of a bank's brochure, `dashboard.html` of a product tour) to count there: they count as the name of a folder only. */
-const SENSITIVE_FOLDER_WORDS: ReadonlySet<string> = new Set(['dashboard', 'account']);
-
-/** `sign-in`, `sign_up`, `SignIn`: two parts that are one of the words together. */
-const SECOND_PART_OF_SIGN = new Set(['in', 'up', 'out']);
+/** Two parts that are one of the words together, however they are joined: `sign-in`, `sign_up`, `SignIn`, `reset-password`, `passwordReset`. */
+const STRONG_PAIRS: ReadonlySet<string> = new Set([
+    'sign in', 'sign up', 'sign out', 'log in', 'log out',
+    'reset password', 'forgot password', 'change password', 'password reset',
+]);
 
 /** The parts of one name, in lower case: `resetPassword.pug` is `reset`, `password`, `pug`. */
 function partsOfName(name: string): string[] {
@@ -37,14 +46,38 @@ function partsOfName(name: string): string[] {
         .filter((part) => part !== '');
 }
 
-function hasASensitiveWord(parts: readonly string[], alsoFolderWords: boolean): boolean {
-    return parts.some((part, index) => SENSITIVE_WORDS.has(part)
-        || (alsoFolderWords && SENSITIVE_FOLDER_WORDS.has(part))
-        || (part === 'sign' && SECOND_PART_OF_SIGN.has(parts[index + 1] ?? '')));
+/** Rule 2: the reason a page is a sign-in, checkout or administrator page by its path alone ("its name says sign-in"), or null. `file` is a project path with forward slashes. */
+export function whySensitiveByName(file: string): string | null {
+    const parts = file.split('/').flatMap(partsOfName);
+    for (let index = 0; index < parts.length; index += 1) {
+        const what = STRONG_WORDS.get(parts[index]) ?? (STRONG_PAIRS.has(`${parts[index]} ${parts[index + 1] ?? ''}`) ? 'sign-in' : undefined);
+        if (what !== undefined) return `its name says ${what}`;
+    }
+    return null;
 }
 
-/** True for a page or a template whose path says that it is a sign-in, payment or administrator page. `file` is a project path with forward slashes. */
-export function isSensitivePage(file: string): boolean {
-    const names = file.split('/').filter((name) => name !== '');
-    return names.some((name, index) => hasASensitiveWord(partsOfName(name), index < names.length - 1));
+/** An attribute's value as HTML, Pug and JSX write it: `="x"`, `='x'`, `=x`, `={"x"}`. */
+const VALUE_OPENS = '\\s*=\\s*(?:\\{\\s*)?["\'`]?';
+const PASSWORD_FIELD = new RegExp(`\\btype${VALUE_OPENS}password(?![\\w-])`, 'i');
+/** A browser fills a payment card into fields marked `autocomplete="cc-number"`, `cc-exp`, `cc-csc` and the like. */
+const CARD_AUTOCOMPLETE = new RegExp(`\\bautocomplete${VALUE_OPENS}cc-`, 'i');
+/** A field whose name or id is the card's number or its security code, in any casing and with any separator. */
+const CARD_FIELD_NAME = new RegExp(`\\b(?:name|id)${VALUE_OPENS}(?:card[\\s_-]?number|cc[\\s_-]?number|cvc|cvv)(?![\\w-])`, 'i');
+const ONE_TIME_CODE_FIELD = new RegExp(`\\bautocomplete${VALUE_OPENS}one-time-code(?![\\w-])`, 'i');
+
+/** Rule 1: the reason a page is a sign-in or payment page by what is in it ("it has a password field"), or null. Works on HTML, Pug, Astro and JSX alike. */
+export function whySensitiveByContent(source: string): string | null {
+    if (PASSWORD_FIELD.test(source)) return 'it has a password field';
+    if (CARD_AUTOCOMPLETE.test(source) || CARD_FIELD_NAME.test(source)) return 'it has a payment card field';
+    if (ONE_TIME_CODE_FIELD.test(source)) return 'it has a one-time-code field';
+    return null;
+}
+
+/**
+ * Why a page or a template is a sign-in, payment or administrator page, in a few words, or null for an ordinary
+ * page. The name is asked first, because it is the reason a person recognises at once; then what is in the page.
+ * `source` is the file's text, or null when it could not be read: the name then decides alone.
+ */
+export function whySensitive(file: string, source: string | null): string | null {
+    return whySensitiveByName(file) ?? (source === null ? null : whySensitiveByContent(source));
 }

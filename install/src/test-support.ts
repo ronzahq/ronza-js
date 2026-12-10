@@ -131,10 +131,10 @@ export function writeLargePugProject(folder: string): void {
     // The signed-in app's pages and the administrator's pages, with partials of their own.
     for (let index = 1; index <= 5; index += 1) writeIn(folder, `views/app/screen-${index}.pug`, pugPage(`Screen ${index}`, ['include ../common/v3/backend_scripts']));
     for (let index = 1; index <= 2; index += 1) writeIn(folder, `views/admin/admin-${index}.pug`, pugPage(`Admin ${index}`, ['include ../common/v3/backend_common_scripts']));
-    // Pages that share nothing: a 404 page, a login page with a partial only it includes, a password page.
+    // Pages that share nothing: a 404 page, a login page with a partial only it includes, a page with a password field.
     writeIn(folder, 'views/404.pug', pugPage('Not found', []));
     writeIn(folder, 'views/frontend/login.pug', pugPage('Log in', ['include ../common/v3/frontend_login_scripts']));
-    writeIn(folder, 'views/frontend/reset.pug', pugPage('Reset your password', ['script(src="/js/reset.js")']));
+    writeIn(folder, 'views/frontend/reset.pug', pugPage('Reset your password', ['input(type="password" name="password")', 'script(src="/js/reset.js")']));
     // An email, and a page that is shown inside a frame on other websites.
     writeIn(folder, 'views/emails/welcome.pug', pugPage('Welcome', []));
     writeIn(folder, 'views/frontend/widget_iframe.pug', pugPage('Widget', ['script(src="/js/widget.js")']));

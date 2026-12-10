@@ -4,6 +4,7 @@ import { applyChanges, snapshotFiles, type FileSnapshot, type FileWriter } from 
 import { findContentSecurityPolicy, type PolicyFound } from './csp.ts';
 import type { RunOptions } from './arguments.ts';
 import { unifiedDiff } from './diff.ts';
+import { readText } from './files.ts';
 import type { GitState } from './git.ts';
 import { INSTALLER_VERSION, type HttpClient } from './http.ts';
 import { readAgent, readSightings, startWatch } from './install-api.ts';
@@ -12,10 +13,11 @@ import { areTheInstallersOwn } from './own-changes.ts';
 import {
     addPackageCommand, findExistingInstall, findPackageManager, foldersUpTo, guideOfRule, installedAgentKeys, LOCKFILE_NAMES, packageCommandText, readProject, recognise,
     RULE_TITLES, yarnMajorVersion,
-    type GuideSlug, type PackageCommand, type RuleName,
+    type GuideSlug, type PackageCommand, type RuleName, type SeparateProject,
 } from './project.ts';
 import { installedChannels, maskedKey, replacementChanges } from './replace.ts';
 import { planRule, type FileChange, type RulePlan } from './rules.ts';
+import { whySensitive } from './sensitive.ts';
 import { requestDeviceAuthorization, revokeToken, waitForToken, type Clock } from './sign-in.ts';
 import { isYes, printable, withoutControlCharacters, type Terminal } from './terminal.ts';
 
@@ -207,6 +209,8 @@ async function askWhich(context: Context, candidates: readonly string[]): Promis
 
 /** The most files a list names one by one; the rest are counted. */
 const MOST_FILES_NAMED = 30;
+/** How many pages the reason of a project that cannot be changed names (see the rules). */
+const MOST_PAGES_NAMED_IN_A_REASON = 10;
 
 /** The end of a list that is cut short. Remembered, so that the plan can say once how to get every list whole. */
 function printAndMore(context: Context, count: number, indent: string = '  '): void {
@@ -227,11 +231,22 @@ function printNamed(context: Context, files: ReadonlyArray<{ readonly path: stri
     if (files.length > MOST_FILES_NAMED) printAndMore(context, files.length - MOST_FILES_NAMED);
 }
 
-/** The folders below that are projects of another kind: named once each, with where to run the installer for them. */
+/**
+ * One separate project, with where a person goes for it. The installer is to be run in its folder only when the
+ * installer edits that kind; for a kind it would refuse there too (an Angular app, a generator's site), the guide
+ * for that kind is named instead; and a project that is not a website has nowhere to go.
+ */
+function separateProjectLine(context: Context, project: SeparateProject): string {
+    if (project.notAWebsite) return `${shown(project.folder)}: it is ${shown(project.what)}, not a website.`;
+    if (project.guide === undefined) return `${shown(project.folder)}: ${shown(project.what)}; run the installer in that folder.`;
+    return `${shown(project.folder)}: it is ${shown(project.what)}; see ${guideAddress(context, project.guide)}`;
+}
+
+/** The folders below that are projects of another kind: named once each, with where to go for them. */
 function printSeparateProjects(context: Context, plan: ChangesPlan): void {
     if (plan.separateProjects.length === 0) return;
     context.print('Separate projects, not changed:');
-    for (const project of plan.separateProjects.slice(0, MOST_FILES_NAMED)) context.print(`  ${shown(project.folder)}: ${shown(project.what)}; run the installer in that folder.`);
+    for (const project of plan.separateProjects.slice(0, MOST_FILES_NAMED)) context.print(`  ${separateProjectLine(context, project)}`);
     if (plan.separateProjects.length > MOST_FILES_NAMED) printAndMore(context, plan.separateProjects.length - MOST_FILES_NAMED);
     context.print('');
 }
@@ -258,7 +273,8 @@ function printSensitivePages(context: Context, plan: ChangesPlan): void {
     const pages = plan.sensitivePages ?? [];
     if (pages.length === 0) return;
     context.print(`Left alone: sign-in, payment and administrator pages (${pages.length}). A chat agent's script should not run on pages that show passwords, payment details or other people's data. Add the line to one of them by hand if you want the agent there.`);
-    printPagesOfAGroup(context, pages);
+    // Each with what makes it one: a field that is in it, or what its name says.
+    printPagesOfAGroup(context, pages.map((page) => `${page.path} (${page.why})`));
     context.print('');
 }
 
@@ -277,6 +293,7 @@ function printSharedWithSensitive(context: Context, plan: ChangesPlan, file: str
     if (!shared) return;
     const one = shared.sensitive.length === 1;
     const names = shared.sensitive.slice(0, PAGES_NAMED_OF_A_GROUP).map(shown).join(', ') + (shared.sensitive.length > PAGES_NAMED_OF_A_GROUP ? ` and ${shared.sensitive.length - PAGES_NAMED_OF_A_GROUP} more` : '');
+    if (shared.sensitive.length > PAGES_NAMED_OF_A_GROUP) context.lists.cut = true;
     const which = file === plan.sharedPlace?.file ? 'include it' : `use ${shown(file)}`;
     context.print(`${shared.sensitive.length} of the ${shared.of} pages that ${which} ${one ? 'is a sign-in or payment page' : 'are sign-in or payment pages'}: ${names}. The line will be on ${one ? 'that page' : 'those pages'} too, because ${one ? 'it shares' : 'they share'} this file. To keep it off ${one ? 'that page' : 'them'}, add the line page by page instead.`);
 }
@@ -423,10 +440,19 @@ function listEveryPage(context: Context, plan: ChangesPlan): void {
     }
     list('Sign-in, payment or administrator screens, which get the agent too', plan.sensitiveScreens ?? []);
     list('Left alone', plan.notPicked.map((file) => `${file.path} (${file.why})`));
-    list('Left alone, sign-in, payment and administrator pages', plan.sensitivePages ?? []);
+    list('Left alone, sign-in, payment and administrator pages', (plan.sensitivePages ?? []).map((page) => `${page.path} (${page.why})`));
+    for (const shared of plan.sharedWithSensitive ?? []) {
+        // The same rule that named them, asked again for the reason of each.
+        const withReasons = shared.sensitive.map((page) => `${page} (${whySensitive(page, readText(path.join(context.folder, page))) ?? 'a sign-in or payment page'})`);
+        list(`Sign-in or payment pages that share ${shared.file}, and get the line with it`, withReasons);
+    }
     for (const group of plan.generatedPages ?? []) list(`Not changed, written by ${group.generator}`, group.pages);
     list('Not changed, because the installer cannot add the line to them safely', plan.leftOut.map((file) => `${file.path} (${file.why})`));
-    list('Separate projects, not changed', plan.separateProjects.map((project) => `${project.folder}: ${project.what}`));
+    if (plan.separateProjects.length > 0) {
+        print(`Separate projects, not changed (${plan.separateProjects.length}):`);
+        for (const project of plan.separateProjects) print(`  ${separateProjectLine(context, project).replace(/: it is /, ': ')}`);
+        print('');
+    }
     print('Nothing was changed.');
 }
 
@@ -879,7 +905,21 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     }
     if (plan.kind !== 'changes') {
         const why = plan.kind === 'does-not-apply' ? plan.why : plan.what;
-        return notRecognised(context, `This looks like ${RULE_TITLES[rule]}, but the installer found no exact place for the change. ${shown(why)}`, guideOfRule(rule) ?? 'coding-assistant');
+        const headline = `This looks like ${RULE_TITLES[rule]}, but the installer found no exact place for the change. ${shown(why)}`;
+        // The reasons name the first pages only. Every one of them can be had, like any other list that is cut.
+        const everyPage = plan.kind === 'does-not-apply' ? plan.leftOut ?? [] : [];
+        if (options.listPages) {
+            print(headline);
+            if (everyPage.length > 0) {
+                print('');
+                print(`Not changed, because the installer cannot add the line to them safely (${everyPage.length}):`);
+                for (const file of everyPage) print(`  ${shown(file.path)} (${shown(file.why)})`);
+            }
+            print('');
+            print('Nothing was changed.');
+            return EXIT_CODE.notRecognised;
+        }
+        return notRecognised(context, everyPage.length > MOST_PAGES_NAMED_IN_A_REASON ? `${headline} Run again with --list-pages to print every page.` : headline, guideOfRule(rule) ?? 'coding-assistant');
     }
     if (options.listPages) {
         listEveryPage(context, plan);
@@ -888,17 +928,23 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     if (plan.websiteMayBe) {
         // A few templates beside a whole project of another kind: the website may well be that project. Said
         // first, and asked before anything else; --yes does not answer it, because it is not the change that is in doubt.
-        const { folder: otherFolder, what, templates } = plan.websiteMayBe;
+        const { folder: otherFolder, what, templates, guide } = plan.websiteMayBe;
         print('');
         printSeparateProjects(context, plan);
+        printHowToListEveryPage(context);
         print(`This project has ${templates} Pug template${templates === 1 ? '' : 's'}, and ${shown(otherFolder)} is ${shown(what)}. The website may be that project and not these templates.`);
         if (!options.dryRun) {
+            // Where the other project goes: the installer when it edits that kind, otherwise the guide for it.
             if (!terminal.interactive) {
-                print(`Nothing was changed, because there is no terminal to ask in. Run the installer in ${shown(otherFolder)}, or run it here in a terminal.`);
+                print(guide === undefined
+                    ? `Nothing was changed, because there is no terminal to ask in. Run the installer in ${shown(otherFolder)}, or run it here in a terminal.`
+                    : `Nothing was changed, because there is no terminal to ask in. For ${shown(otherFolder)}, see ${guideAddress(context, guide)}; or run the installer here in a terminal.`);
                 return EXIT_CODE.failed;
             }
             if (!isYes(await terminal.ask('Add the agent to the Pug templates here anyway? (y/N) '))) {
-                print(`Nothing was changed. To add the agent to the other project, run the installer in ${shown(otherFolder)}.`);
+                print(guide === undefined
+                    ? `Nothing was changed. To add the agent to the other project, run the installer in ${shown(otherFolder)}.`
+                    : `Nothing was changed. For the other project, see ${guideAddress(context, guide)}`);
                 return EXIT_CODE.failed;
             }
         }

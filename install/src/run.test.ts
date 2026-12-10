@@ -1826,7 +1826,7 @@ describe('a folder below the project that is a project of another kind', () => {
         const before = snapshotOfFolder(folder);
         const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
-        const named = 'Separate projects, not changed:\n  admin: a separate Angular app; run the installer in that folder.';
+        const named = `Separate projects, not changed:\n  admin: it is a separate Angular app; see ${standIn.url}/docs/install/angular`;
         expect(outcome.output.split(named)).toHaveLength(3);
         expect(outcome.output.indexOf(named)).toBeLessThan(outcome.output.indexOf('Make this change?'));
         expect(outcome.output.lastIndexOf(named)).toBeGreaterThan(outcome.output.indexOf('Files changed:'));
@@ -1885,7 +1885,7 @@ describe('a large Express and Pug website whose pages share a partial', () => {
         const folder = largeProject();
         const outcome = await run(folder, ['--no-wait'], { answers: ['n', 'y', ''] });
         const plan = outcome.output.slice(0, outcome.output.indexOf('Make this change? (y/N) '));
-        const heading = `${SENSITIVE_HEADING(4)}\n  views/admin/admin-1.pug\n  views/admin/admin-2.pug\n  views/frontend/login.pug\n  views/frontend/reset.pug`;
+        const heading = `${SENSITIVE_HEADING(4)}\n  views/admin/admin-1.pug (its name says administrator)\n  views/admin/admin-2.pug (its name says administrator)\n  views/frontend/login.pug (its name says sign-in)\n  views/frontend/reset.pug (it has a password field)`;
         expect(plan).toContain(heading);
         expect(outcome.output.split(heading)).toHaveLength(3);
         // The partial of the administrator's pages, and the one whose own name says it is the signed-in app's, are not offered.
@@ -1944,8 +1944,10 @@ describe('a large Express and Pug website whose pages share a partial', () => {
         expect(changedFiles(before, snapshotOfFolder(folder))).toEqual(['views/common/frontend_scripts.pug']);
         expect(readFileSync(path.join(folder, 'views/common/frontend_scripts.pug'), 'utf8')).toBe(`script(src="/js/site.js")\n${PUG_LINE}\n`);
         expect(outcome.output).toContain('The line goes into views/common/frontend_scripts.pug, which 6 of your 9 pages include.');
-        expect(outcome.output).toContain(`${SENSITIVE_HEADING(2)}\n  views/account/index.pug\n  views/account/settings.pug`);
-        expect(outcome.output).toContain('  1 page includes no shared partial, and is left for you to decide:\n    views/status.pug');
+        // The account pages hold no password or payment field: they are ordinary pages, left for the person because
+        // the partial they share is the signed-in app's by its name.
+        expect(outcome.output).toContain('  3 pages include no shared partial, and are left for you to decide:\n    views/account/index.pug\n    views/account/settings.pug\n    views/status.pug');
+        expect(outcome.output).not.toContain('Left alone: sign-in');
         expect(outcome.output).not.toContain('views/common/backend_scripts.pug');
     });
 
@@ -1968,7 +1970,7 @@ describe('sign-in, payment and administrator pages of the other kinds of project
         const outcome = await run(folder, UNATTENDED, { interactive: false });
         expect(outcome.exitCode, outcome.output).toBe(0);
         expect(changedFiles(before, snapshotOfFolder(folder))).toEqual(['about.html', 'index.html', 'pages/contact.html']);
-        const heading = `${SENSITIVE_HEADING(3)}\n  admin/index.html\n  checkout/card.html\n  login.html`;
+        const heading = `${SENSITIVE_HEADING(3)}\n  admin/index.html (its name says administrator)\n  checkout/card.html (its name says checkout)\n  login.html (its name says sign-in)`;
         expect(outcome.output.split(heading)).toHaveLength(3);
         // Leaving them alone is not a partial install: nothing is said of "3 of 6 pages".
         expect(outcome.output).not.toContain('of 6 pages');
@@ -1985,7 +1987,8 @@ describe('sign-in, payment and administrator pages of the other kinds of project
         const folder = copyOfTestProject('html');
         for (let index = 1; index <= 8; index += 1) write(folder, `admin/screen-${index}.html`, PAGE);
         const outcome = await run(folder, ['--dry-run'], { interactive: false });
-        expect(outcome.output).toContain(`${SENSITIVE_HEADING(8)}\n  admin/screen-1.html\n  admin/screen-2.html\n  admin/screen-3.html\n  admin/screen-4.html\n  admin/screen-5.html\n  and 3 more`);
+        expect(outcome.output).toContain(`${SENSITIVE_HEADING(8)}\n  admin/screen-1.html (its name says administrator)\n  admin/screen-2.html (its name says administrator)\n  admin/screen-3.html (its name says administrator)\n  admin/screen-4.html (its name says administrator)\n  admin/screen-5.html (its name says administrator)\n  and 3 more`);
+        expect(outcome.output).toContain(LIST_PAGES_HINT);
     });
 
     it('a project with nothing but such pages is not changed, and is told about the flag', async () => {
@@ -1994,7 +1997,7 @@ describe('sign-in, payment and administrator pages of the other kinds of project
         write(folder, 'admin/index.html', PAGE);
         const outcome = await run(folder, UNATTENDED, { interactive: false });
         expect(outcome.exitCode).toBe(2);
-        expect(outcome.output).toContain('The only pages here are sign-in, payment or administrator pages (admin/index.html, login.html), which the installer leaves alone. To add the line to them, run again with --include-sensitive-pages.');
+        expect(outcome.output).toContain('The only pages here are sign-in, payment or administrator pages (admin/index.html: its name says administrator; login.html: its name says sign-in), which the installer leaves alone. To add the line to them, run again with --include-sensitive-pages.');
     });
 
     it('Astro: a layout that a sign-up page uses is changed and the plan says so', async () => {
@@ -2006,12 +2009,12 @@ describe('sign-in, payment and administrator pages of the other kinds of project
         write(folder, 'src/pages/login.astro', '---\n---\n<html>\n    <body>\n        <h1>Log in</h1>\n    </body>\n</html>\n');
         const outcome = await run(folder, ['--dry-run'], { interactive: false });
         expect(outcome.output).toMatch(new RegExp(`1 of the \\d+ pages that use ${layouts[0].replace(/[.]/g, '\\.')} is a sign-in or payment page: src/pages/signup\\.astro\\. The line will be on that page too, because it shares this file\\.`));
-        expect(outcome.output).toContain(`${SENSITIVE_HEADING(1)}\n  src/pages/login.astro`);
+        expect(outcome.output).toContain(`${SENSITIVE_HEADING(1)}\n  src/pages/login.astro (its name says sign-in)`);
     });
 
     it('Next.js and React: the plan says that the agent will be on such screens too, and how to keep it off one', async () => {
         const next = copyOfTestProject('nextjs');
-        for (const route of ['(auth)/login', 'dashboard/billing', 'admin/users', 'admin/invoices', 'blog']) write(next, `app/${route}/page.tsx`, 'export default function Page() {\n    return <h1>Page</h1>;\n}\n');
+        for (const route of ['(auth)/login', 'dashboard/billing', 'admin/users', 'admin/invoices', 'checkout', 'blog']) write(next, `app/${route}/page.tsx`, 'export default function Page() {\n    return <h1>Page</h1>;\n}\n');
         const outcome = await run(next, ['--dry-run'], { interactive: false });
         const sentence = 'This app also has sign-in, payment or administrator screens (app/(auth)/login/page.tsx, app/admin/invoices/page.tsx, app/admin/users/page.tsx and 1 more). The agent is rendered once for the whole app, so it will be on them too. To keep its launcher off a screen, call Ronza(\'hide\') there, or render the agent only in the public part of the app.';
         expect(outcome.output).toContain(sentence);
@@ -2072,7 +2075,8 @@ describe('an Express and Pug project beside a separate front end', () => {
         expect(outcome.exitCode).toBe(1);
         expect(outcome.questions).toEqual([ASK]);
         const said = outcome.output.slice(0, outcome.output.indexOf(ASK));
-        expect(said).toContain('Separate projects, not changed:\n  frontend: a separate Angular app; run the installer in that folder.');
+        expect(said).toContain(`Separate projects, not changed:\n  frontend: it is a separate Angular app; see ${standIn.url}/docs/install/angular`);
+        expect(outcome.output).not.toContain('run the installer in');
         expect(said).toContain('This project has 1 Pug template, and frontend is a separate Angular app. The website may be that project and not these templates.');
         expect(snapshotOfFolder(folder)).toEqual(before);
         expect(standIn.requests).toEqual([]);
@@ -2090,7 +2094,7 @@ describe('an Express and Pug project beside a separate front end', () => {
         const before = snapshotOfFolder(unattended);
         const stopped = await run(unattended, UNATTENDED, { interactive: false });
         expect(stopped.exitCode).toBe(1);
-        expect(stopped.output).toContain('Nothing was changed, because there is no terminal to ask in. Run the installer in frontend, or run it here in a terminal.');
+        expect(stopped.output).toContain(`Nothing was changed, because there is no terminal to ask in. For frontend, see ${standIn.url}/docs/install/angular; or run the installer here in a terminal.`);
         expect(snapshotOfFolder(unattended)).toEqual(before);
     });
 
@@ -2101,7 +2105,7 @@ describe('an Express and Pug project beside a separate front end', () => {
         const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
         expect(outcome.questions[0]).toBe('Make this change? (y/N) ');
-        expect(outcome.output).toContain('Separate projects, not changed:\n  frontend: a separate Angular app; run the installer in that folder.');
+        expect(outcome.output).toContain(`Separate projects, not changed:\n  frontend: it is a separate Angular app; see ${standIn.url}/docs/install/angular`);
     });
 });
 
@@ -2128,6 +2132,83 @@ describe('a project that is not a website, or whose pages a server renders', () 
         expect(forumOutcome.output).toContain(`${standIn.url}/docs/install/coding-assistant`);
         expect(snapshotOfFolder(forum)).toEqual(forumBefore);
         expect(standIn.requests.filter((request) => !request.path.startsWith('/docs/'))).toEqual([]);
+    });
+});
+
+describe('a separate project in a folder below', () => {
+    const PAGE = '<!doctype html>\n<html>\n<body>\n<h1>Page</h1>\n</body>\n</html>\n';
+
+    it('is told to run the installer there only when the installer edits that kind; otherwise it is sent to its guide', async () => {
+        const folder = copyOfTestProject('html');
+        write(folder, 'shop/package.json', JSON.stringify({ name: 'shop', dependencies: { react: '19.0.0' }, devDependencies: { vite: '7.0.0' } }));
+        write(folder, 'shop/index.html', '<!doctype html>\n<html>\n<body>\n<div id="root"></div>\n<script type="module" src="/src/main.jsx"></script>\n</body>\n</html>\n');
+        write(folder, 'blog/package.json', JSON.stringify({ name: 'blog', devDependencies: { '@11ty/eleventy': '3.0.0' } }));
+        write(folder, 'blog/index.html', PAGE);
+        write(folder, 'desk/package.json', JSON.stringify({ name: 'desk', devDependencies: { electron: '33.0.0' } }));
+        write(folder, 'desk/index.html', PAGE);
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.output).toContain([
+            'Separate projects, not changed:',
+            `  blog: it is a separate Eleventy site; see ${standIn.url}/docs/install/coding-assistant`,
+            '  desk: it is a separate Electron app, not a website.',
+            '  shop: a separate React app built with Vite; run the installer in that folder.',
+        ].join('\n'));
+    });
+});
+
+describe('a page judged by what it is', () => {
+    it('a home page that holds the sign-in form is named in the plan with the reason, and not changed', async () => {
+        const folder = copyOfTestProject('express-pug');
+        write(folder, 'views/welcome.pug', 'html\n  body\n    h1 Welcome\n    form(action="/login", method="post")\n      input(type="password", name="password")\n');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, UNATTENDED, { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output.split(`${SENSITIVE_HEADING(1)}\n  views/welcome.pug (it has a password field)`)).toHaveLength(3);
+        expect(changedFiles(before, snapshotOfFolder(folder))).toEqual(['views/layout.pug']);
+    });
+
+    it('a layout whose body tag runs over several lines carries the website: one plain question, nothing left out', async () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', dependencies: { express: '^4.19.0', pug: '^3.0.0' } }));
+        write(folder, 'views/layout.pug', 'doctype html\nhtml\n  head\n    title Site\n  body(\n    class="site"\n    data-theme="light"\n  )\n    block content\n');
+        for (const name of ['home', 'pricing', 'contact', 'blog', 'about']) write(folder, `views/${name}.pug`, `extends layout\n\nblock content\n  h1 ${name}\n`);
+        for (const name of ['404', '500', '503']) write(folder, `views/${name}.pug`, 'doctype html\nhtml\n  head\n    title Error\n  body\n    h1 Something went wrong\n');
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions[0]).toBe('Make this change? (y/N) ');
+        expect(outcome.output).not.toContain('of 4 pages');
+        expect(readFileSync(path.join(folder, 'views/layout.pug'), 'utf8')).toMatch(/ {2}\)\n {4}block content\n {4}script\(async src="[^"]+"\)\n$/);
+    });
+});
+
+describe('every list of the plan that is cut', () => {
+    it('is followed by the line about --list-pages: the pages a few sign-in pages share a file with, too', async () => {
+        const folder = copyOfTestProject('express-pug');
+        for (const name of ['login', 'logout', 'signup', 'register', 'admin', 'checkout', 'otp']) write(folder, `views/${name}.pug`, 'extends layout\n\nblock content\n    h1 Screen\n');
+        for (let index = 1; index <= 12; index += 1) write(folder, `views/page-${index}.pug`, 'extends layout\n\nblock content\n    h1 Page\n');
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.output).toContain('7 of the 21 pages that use views/layout.pug are sign-in or payment pages: views/admin.pug, views/checkout.pug, views/login.pug, views/logout.pug, views/otp.pug and 2 more.');
+        expect(outcome.output.split(LIST_PAGES_HINT)).toHaveLength(2);
+        const listed = await run(folder, ['--list-pages'], { interactive: false });
+        expect(listed.output).toContain('Sign-in or payment pages that share views/layout.pug, and get the line with it (7):\n  views/admin.pug (its name says administrator)');
+        expect(listed.output).toContain('  views/signup.pug (its name says sign-in)');
+    });
+
+    it('holds for a project in which no page can be changed: the reasons are cut, and --list-pages prints them all', async () => {
+        const folder = emptyTemporaryFolder();
+        for (let index = 1; index <= 12; index += 1) {
+            const name = String(index).padStart(2, '0');
+            write(folder, `example-${name}.html`, `<!doctype html>\n<html>\n  <body>\n    <h1>Example ${name}</h1>\n  </body>\n  <script>\n    console.log("example ${name}");\n  </script>\n</html>\n`);
+        }
+        const outcome = await run(folder, ['--dry-run'], { interactive: false });
+        expect(outcome.exitCode).toBe(2);
+        // The sentence names the first pages only (and is itself kept short), so it ends with how to see them all.
+        expect(outcome.output).not.toContain('example-12.html');
+        expect(outcome.output).toContain(LIST_PAGES_HINT);
+        const listed = await run(folder, ['--list-pages'], { interactive: false });
+        expect(listed.exitCode).toBe(2);
+        expect(listed.output).toContain('Not changed, because the installer cannot add the line to them safely (12):\n  example-01.html (more of the page follows its closing body tag)');
+        expect(listed.output).toContain('  example-12.html (more of the page follows its closing body tag)');
     });
 });
 
@@ -2162,7 +2243,7 @@ describe('a list that is too long to print whole', () => {
         expect(outcome.output).toContain('Would be changed (1):\n  index.html');
         expect(outcome.output).toContain('Not changed, because the installer cannot add the line to them safely (35):\n  examples/example-01.html (more of the page follows its closing body tag)');
         for (let index = 1; index <= 35; index += 1) expect(outcome.output).toContain(`  examples/example-${String(index).padStart(2, '0')}.html (`);
-        expect(outcome.output).toContain('Left alone, sign-in, payment and administrator pages (1):\n  login.html');
+        expect(outcome.output).toContain('Left alone, sign-in, payment and administrator pages (1):\n  login.html (its name says sign-in)');
         expect(outcome.output).toContain('Separate projects, not changed (1):\n  shop: a separate Vue app');
         expect(outcome.output).not.toContain('and 5 more');
         expect(outcome.output).not.toMatch(/^\+\+\+ b\//m);
@@ -2313,6 +2394,16 @@ describe('a website that sends a Content Security Policy', () => {
         const ancestors = copyOfTestProject('express-pug');
         write(ancestors, 'security.js', 'app.use((request, response, next) => {\n    response.setHeader(\'Content-Security-Policy\', "frame-ancestors \'none\'");\n    next();\n});\n');
         expect((await run(ancestors, ['--dry-run'], { interactive: false })).output).not.toContain('Content Security Policy');
+    });
+
+    it('is not warned about for a helmet too old to send one by itself, or for text that only looks like a policy', async () => {
+        const old = copyOfTestProject('express-pug');
+        write(old, 'package.json', JSON.stringify({ name: 'site', private: true, dependencies: { express: '^4.16.0', helmet: '^3.11.0', pug: '^3.0.0' } }));
+        write(old, 'app.js', 'const express = require("express");\nconst helmet = require("helmet");\n\nconst app = express();\napp.use(helmet());\napp.set("view engine", "pug");\n');
+        expect((await run(old, ['--dry-run'], { interactive: false })).output).not.toContain('Content Security Policy');
+        const examples = copyOfTestProject('astro');
+        write(examples, 'src/components/HeaderList.astro', '---\nconst rows = [\n  ["hsts", "max-age=63072000", "good"],\n  ["csp", "default-src \'self\'", "good"],\n];\n---\n<ul>{rows.map((row) => <li>{row[0]}: {row[1]}</li>)}</ul>\n');
+        expect((await run(examples, ['--dry-run'], { interactive: false })).output).not.toContain('Content Security Policy');
     });
 
     it('is not mentioned when the policy already allows the two addresses, or when there is none', async () => {
