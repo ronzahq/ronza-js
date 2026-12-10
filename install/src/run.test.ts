@@ -2181,6 +2181,95 @@ describe('a page judged by what it is', () => {
     });
 });
 
+describe('a layout that holds a sign-in form', () => {
+    const ASK = 'Add the agent to a layout that holds a sign-in form? (y/N) ';
+    const SAID = 'Every page of this website has a sign-in form, in views/layout.pug (it has a password field). The line goes into that file, so the agent will be on pages that show that form.';
+    const HOW_TO_GO_ON = 'Run again with --include-sensitive-pages to add it.';
+
+    function websiteWithALoginBox(): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', dependencies: { express: '^4.19.0', pug: '^3.0.0' } }));
+        write(folder, 'views/layout.pug', 'doctype html\nhtml\n  head\n    title Site\n  body\n    header\n      a(href="/") Home\n      form.login-box(action="/login", method="post")\n        input(type="email", name="email")\n        input(type="password", name="password")\n        button Log in\n    block content\n');
+        for (const name of ['home', 'pricing', 'contact', 'blog', 'about']) write(folder, `views/${name}.pug`, `extends layout\n\nblock content\n  h1 ${name}\n`);
+        return folder;
+    }
+
+    it('is asked about in its own words, after the plan said so before the diff; a yes makes the change', async () => {
+        const folder = websiteWithALoginBox();
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions[0]).toBe(ASK);
+        expect(outcome.questions).not.toContain('Make this change? (y/N) ');
+        expect(outcome.output.indexOf(SAID)).toBeGreaterThan(-1);
+        expect(outcome.output.indexOf(SAID)).toBeLessThan(outcome.output.indexOf('The change ('));
+        expect(outcome.output).not.toContain('The only pages here');
+        expect(readFileSync(path.join(folder, 'views/layout.pug'), 'utf8')).toContain('cdn.ronza.ai/w/');
+    });
+
+    it('is not changed unless the answer is a yes', async () => {
+        const folder = websiteWithALoginBox();
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--no-wait'], { answers: [''] });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.questions).toEqual([ASK]);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requests).toEqual([]);
+    });
+
+    it('with no terminal, or with --yes alone, is not changed: the plan is printed and the last line says how to go on', async () => {
+        for (const [args, interactive] of [[[], false], [UNATTENDED, false], [['--yes', '--no-wait'], true]] as Array<[string[], boolean]>) {
+            const folder = websiteWithALoginBox();
+            const before = snapshotOfFolder(folder);
+            const outcome = await run(folder, args, { interactive });
+            expect(outcome.exitCode, args.join(' ')).toBe(1);
+            expect(outcome.questions).toEqual([]);
+            expect(outcome.output).toContain(SAID);
+            expect(outcome.output).toContain('+++ b/views/layout.pug');
+            expect(outcome.output.trimEnd().split('\n').pop()).toBe(HOW_TO_GO_ON);
+            expect(snapshotOfFolder(folder)).toEqual(before);
+            expect(standIn.requests).toEqual([]);
+        }
+    });
+
+    it('with --include-sensitive-pages is changed without that question, and nothing is said about the form', async () => {
+        const folder = websiteWithALoginBox();
+        const outcome = await run(folder, [...UNATTENDED, '--include-sensitive-pages'], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.output).not.toContain('sign-in form');
+        expect(readFileSync(path.join(folder, 'views/layout.pug'), 'utf8')).toContain('cdn.ronza.ai/w/');
+        const asked = await run(websiteWithALoginBox(), ['--no-wait', '--include-sensitive-pages'], { answers: ['y', ''] });
+        expect(asked.questions[0]).toBe('Make this change? (y/N) ');
+    });
+
+    it('beside a login page of its own: the layout is asked about, and the page is left alone and named', async () => {
+        const folder = websiteWithALoginBox();
+        write(folder, 'views/login.pug', pugPage('Log in', ['input(type="password" name="password")']));
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--no-wait'], { answers: ['y', ''] });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        expect(outcome.questions[0]).toBe(ASK);
+        expect(outcome.output).toContain(`${SENSITIVE_HEADING(1)}\n  views/login.pug (its name says sign-in)`);
+        expect(changedFiles(before, snapshotOfFolder(folder))).toEqual(['views/layout.pug']);
+    });
+
+    it('with a payment form or a one-time code form has those words, and a partial is called a partial', async () => {
+        const shop = copyOfTestProject('astro');
+        const layout = 'src/layouts/Layout.astro';
+        write(shop, layout, testProjectFile('astro', layout).replace('<slot />', '<form><input autocomplete="cc-number" /></form>\n        <slot />'));
+        const payment = await run(shop, ['--no-wait'], { answers: [''] });
+        expect(payment.output).toContain(`has a payment form, in ${layout} (it has a payment card field). The line goes into that file, so the agent will be on pages that show that form.`);
+        expect(payment.questions).toEqual(['Add the agent to a layout that holds a payment form? (y/N) ']);
+
+        const large = emptyTemporaryFolder();
+        writeLargePugProject(large);
+        write(large, LARGE_PUG_PROJECT.mainPartial, 'form.code\n    input(autocomplete="one-time-code")\nscript(src="/js/site.js")\n');
+        const code = await run(large, ['--no-wait'], { answers: ['n', ''] });
+        expect(code.output).toContain(`has a one-time code form, in ${LARGE_PUG_PROJECT.mainPartial} (it has a one-time-code field).`);
+        expect(code.questions[1]).toBe('Add the agent to a partial that holds a one-time code form? (y/N) ');
+        expect(code.exitCode).toBe(1);
+    });
+});
+
 describe('every list of the plan that is cut', () => {
     it('is followed by the line about --list-pages: the pages a few sign-in pages share a file with, too', async () => {
         const folder = copyOfTestProject('express-pug');

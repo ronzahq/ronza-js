@@ -1015,6 +1015,90 @@ describe('a page judged by what it is, not only by its name', () => {
     });
 });
 
+describe('a shared file that holds a sign-in form', () => {
+    const LAYOUT_WITH_A_LOGIN_BOX = 'doctype html\nhtml\n  head\n    title Site\n  body\n    header\n      a(href="/") Home\n      form.login-box(action="/login", method="post")\n        input(type="email", name="email")\n        input(type="password", name="password")\n        button Log in\n    block content\n';
+
+    function websiteWithALoginBox(): string {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', dependencies: { express: '^4.19.0', pug: '^3.0.0' } }));
+        write(folder, 'views/layout.pug', LAYOUT_WITH_A_LOGIN_BOX);
+        for (const name of ['home', 'pricing', 'contact', 'blog', 'about']) write(folder, `views/${name}.pug`, `extends layout\n\nblock content\n  h1 ${name}\n`);
+        return folder;
+    }
+
+    it('Pug: the layout is in the plan, and the plan says that it holds the form; its pages are ordinary pages', () => {
+        const plan = planRule('express-pug', websiteWithALoginBox(), values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['views/layout.pug']);
+        expect(plan.formsInSharedFiles).toEqual([{ file: 'views/layout.pug', kind: 'layout', why: 'it has a password field', form: 'a sign-in form' }]);
+        expect(plan.sensitivePages).toBeUndefined();
+        expect(plan.sharedWithSensitive).toBeUndefined();
+        // With the rule switched off nothing is said about it.
+        const all = planRule('express-pug', websiteWithALoginBox(), values(), undefined, { includeSensitivePages: true });
+        expect(all.kind === 'changes' ? all.formsInSharedFiles : 'x').toBeUndefined();
+    });
+
+    it('Pug: a page of its own that is a sign-in page is still left alone beside such a layout', () => {
+        const folder = websiteWithALoginBox();
+        write(folder, 'views/login.pug', pugPage('Log in', ['input(type="password" name="password")']));
+        write(folder, 'views/welcome.pug', pugPage('Welcome', ['input(type="password" name="password")']));
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['views/layout.pug']);
+        expect(plan.formsInSharedFiles).toEqual([{ file: 'views/layout.pug', kind: 'layout', why: 'it has a password field', form: 'a sign-in form' }]);
+        expect(plan.sensitivePages).toEqual([{ path: 'views/login.pug', why: 'its name says sign-in' }, { path: 'views/welcome.pug', why: 'it has a password field' }]);
+    });
+
+    it('Pug: the partial that most pages include is treated the same way, and a layout with such a name is still left alone', () => {
+        const folder = emptyTemporaryFolder();
+        writeLargePugProject(folder);
+        write(folder, LARGE_PUG_PROJECT.mainPartial, 'form.code\n    input(autocomplete="one-time-code")\nscript(src="/js/site.js")\n');
+        const plan = planRule('express-pug', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual([LARGE_PUG_PROJECT.mainPartial]);
+        expect(plan.formsInSharedFiles).toEqual([{ file: LARGE_PUG_PROJECT.mainPartial, kind: 'partial', why: 'it has a one-time-code field', form: 'a one-time code form' }]);
+
+        const named = websiteWithALoginBox();
+        write(named, 'views/admin/layout.pug', LAYOUT_WITH_A_LOGIN_BOX);
+        write(named, 'views/admin/users.pug', 'extends layout\n\nblock content\n  h1 Users\n');
+        const namedPlan = planRule('express-pug', named, values());
+        if (namedPlan.kind !== 'changes') throw new Error(JSON.stringify(namedPlan));
+        expect(namedPlan.changes.map((change) => change.path)).toEqual(['views/layout.pug']);
+        expect(namedPlan.sensitivePages).toEqual([{ path: 'views/admin/layout.pug', why: 'its name says administrator' }]);
+    });
+
+    it('Astro: a layout with a payment form is in the plan and said so; a page of its own with one is left alone', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'src/layouts/Shop.astro', '---\n---\n<html>\n    <body>\n        <form><input autocomplete="cc-number" /></form>\n        <slot />\n    </body>\n</html>\n');
+        for (const name of ['index', 'about']) write(folder, `src/pages/${name}.astro`, '---\nimport Shop from \'../layouts/Shop.astro\';\n---\n<Shop><h1>Page</h1></Shop>\n');
+        write(folder, 'src/pages/order.astro', '---\n---\n<html>\n    <body>\n        <form><input name="cardNumber" /></form>\n    </body>\n</html>\n');
+        const plan = planRule('astro', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.changes.map((change) => change.path)).toEqual(['src/layouts/Shop.astro']);
+        expect(plan.formsInSharedFiles).toEqual([{ file: 'src/layouts/Shop.astro', kind: 'layout', why: 'it has a payment card field', form: 'a payment form' }]);
+        expect(plan.sensitivePages).toEqual([{ path: 'src/pages/order.astro', why: 'it has a payment card field' }]);
+    });
+
+    it('Next.js: a root layout that holds the form itself is in the plan and said so', () => {
+        const folder = copyOfTestProject('nextjs');
+        write(folder, 'app/layout.tsx', testProjectFile('nextjs', 'app/layout.tsx').replace('{children}', '<form><input type="password" name="password" /></form>\n                {children}'));
+        const plan = planRule('nextjs', folder, values());
+        if (plan.kind !== 'changes') throw new Error(JSON.stringify(plan));
+        expect(plan.formsInSharedFiles).toEqual([{ file: 'app/layout.tsx', kind: 'layout', why: 'it has a password field', form: 'a sign-in form' }]);
+        const plain = planRule('nextjs', copyOfTestProject('nextjs'), values());
+        expect(plain.kind === 'changes' ? plain.formsInSharedFiles : 'x').toBeUndefined();
+    });
+
+    it('never calls the pages "the only pages here" when what is left alone is a layout that mostly such pages use', () => {
+        const folder = emptyTemporaryFolder();
+        write(folder, 'package.json', JSON.stringify({ name: 'site', dependencies: { express: '^4.19.0', pug: '^3.0.0' } }));
+        write(folder, 'views/layout.pug', 'doctype html\nhtml\n  body\n    block content\n');
+        for (const name of ['login', 'signup', 'help']) write(folder, `views/${name}.pug`, 'extends layout\n\nblock content\n  h1 Screen\n');
+        const plan = planRule('express-pug', folder, values());
+        expect(plan.kind === 'does-not-apply' ? plan.why : JSON.stringify(plan)).toBe('Nothing here is left to change (views/layout.pug: most of the pages that use it are sign-in, payment or administrator pages). To add the line all the same, run again with --include-sensitive-pages.');
+    });
+});
+
 describe('a page that is shown inside another page', () => {
     it('is left alone and named, in a plain website and in an Astro site too', () => {
         const html = copyOfTestProject('html');

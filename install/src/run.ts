@@ -366,10 +366,34 @@ function printSharedPlace(context: Context, plan: ChangesPlan): void {
     context.print('');
 }
 
+/**
+ * A shared file that holds a sign-in form itself (a login box in the header of every page): the plan says so before
+ * the diff, because the line in that file puts the agent on pages that show the form.
+ */
+function printFormsInSharedFiles(context: Context, plan: ChangesPlan): void {
+    const forms = plan.formsInSharedFiles ?? [];
+    // "Every page of this website" when the file is the one place the line goes; otherwise the pages of each file.
+    const whose = plan.changes.length === 1 ? 'Every page of this website' : 'Every page that uses this file';
+    for (const shared of forms) {
+        context.print(`${whose} has ${shared.form}, in ${shown(shared.file)} (${shared.why}). The line goes into that file, so the agent will be on pages that show that form.`);
+    }
+    if (forms.length > 0) context.print('');
+}
+
+/** The question about such a file, in its own words. Null when the plan has none. */
+function questionAboutForms(plan: ChangesPlan): string | null {
+    const forms = plan.formsInSharedFiles ?? [];
+    if (forms.length === 0) return null;
+    const kinds = new Set(forms.map((shared) => shared.kind));
+    const what = forms.length > 1 ? `${kinds.size === 1 ? `${forms[0].kind}s` : 'shared files'} that hold` : `a ${forms[0].kind} that holds`;
+    return `Add the agent to ${what} ${forms[0].form}? (y/N) `;
+}
+
 function showChange(context: Context, plan: ChangesPlan, packageCommand: PackageCommand | null): void {
     // What one shared place covers was said just before, and ended with an empty line of its own.
     if (!plan.sharedPlace) context.print('');
     printPolicyWarning(context, context.policy);
+    printFormsInSharedFiles(context, plan);
     context.print('The change (the key is written as pk_… until you sign in):');
     context.print('');
     if (isAVeryLargeChange(plan)) {
@@ -435,6 +459,7 @@ function listEveryPage(context: Context, plan: ChangesPlan): void {
         print('');
     }
     list('Would be changed', plan.changes.map((change) => change.path));
+    list('Shared files that hold a form themselves, and are asked about', (plan.formsInSharedFiles ?? []).map((shared) => `${shared.file} (${shared.why})`));
     for (const place of plan.otherPlaces ?? []) {
         list(place.partial === null ? 'Not covered, pages that include no shared partial' : `Not covered, pages that include ${place.partial}`, place.pages);
     }
@@ -982,6 +1007,15 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
         return EXIT_CODE.done;
     }
     const pagesInAll = plan.changes.length + plan.leftOut.length;
+    // A shared file that holds a sign-in form has a question of its own, whose answer is no unless it is a yes.
+    // --yes is not that answer: it says yes to a change, not to an agent beside a sign-in form. Without a person to
+    // ask, nothing is changed, and the last line says how to go on.
+    const aboutForms = questionAboutForms(plan);
+    if (aboutForms !== null && (!terminal.interactive || options.yes)) {
+        print('Nothing was changed.');
+        print('Run again with --include-sensitive-pages to add it.');
+        return EXIT_CODE.failed;
+    }
     if (isAVeryLargeChange(plan) && !options.allowManyFiles) {
         // A very large change has a question of its own, and --yes is not its answer.
         if (!terminal.interactive) {
@@ -992,7 +1026,7 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
             print('Nothing was changed.');
             return EXIT_CODE.failed;
         }
-    } else if (!options.yes) {
+    } else if (!options.yes && aboutForms === null) {
         if (!terminal.interactive) {
             print(plan.leftOut.length > 0
                 ? `Nothing was changed. To add the agent to these ${plan.changes.length} of ${pagesInAll} pages anyway, run the command again with --yes.`
@@ -1006,6 +1040,11 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
             print('Nothing was changed.');
             return EXIT_CODE.failed;
         }
+    }
+
+    if (aboutForms !== null && !isYes(await terminal.ask(aboutForms))) {
+        print('Nothing was changed.');
+        return EXIT_CODE.failed;
     }
 
     // 5 to 8.

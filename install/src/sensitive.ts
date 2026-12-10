@@ -81,3 +81,21 @@ export function whySensitiveByContent(source: string): string | null {
 export function whySensitive(file: string, source: string | null): string | null {
     return whySensitiveByName(file) ?? (source === null ? null : whySensitiveByContent(source));
 }
+
+/** What the form around each kind of field is called. */
+const FORM_OF_A_FIELD: Readonly<Record<string, string>> = {
+    'it has a password field': 'a sign-in form',
+    'it has a payment card field': 'a payment form',
+    'it has a one-time-code field': 'a one-time code form',
+};
+
+/**
+ * The form a file holds, by rule 1: the reason ("it has a password field") and what the form is called ("a sign-in
+ * form"), or null. This is asked of a file that many pages share (a layout, a partial). Such a file is not a
+ * sign-in page: it puts a sign-in form on ordinary pages (a login box in the header). So it is not left alone like
+ * a page; a person is told, and asked.
+ */
+export function formInAFile(source: string): { readonly why: string; readonly form: string } | null {
+    const why = whySensitiveByContent(source);
+    return why === null ? null : { why, form: FORM_OF_A_FIELD[why] ?? 'a sign-in form' };
+}

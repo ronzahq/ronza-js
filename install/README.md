@@ -103,6 +103,12 @@ Words that ordinary pages have too (`password`, `card`, `payment`, `billing`, `s
 are ordinary pages unless such a field is in them. A wrong guess costs nothing: the page is named, and you can add
 the line to it by hand.
 
+A layout or partial that holds such a form itself (a login box in the header of every page) is another matter:
+its pages are ordinary pages. The plan says so before the diff, "Every page of this website has a sign-in form, in
+views/layout.pug (it has a password field)", and asks "Add the agent to a layout that holds a sign-in form?", where
+the answer is no unless you say yes. `--yes` does not answer it: with no terminal, or with `--yes`, nothing is
+changed and the last line says to run again with `--include-sensitive-pages`.
+
 A layout or partial that mostly such pages use is not offered at all. One that a few of them share with the rest
 of the website is used, and the plan names those pages: the line will be on them too, because they share the file.
 `--include-sensitive-pages` switches all of this off. With React and Next.js the agent is rendered once for the
@@ -131,8 +137,8 @@ A website that sends a Content Security Policy blocks the agent until the policy
 a policy in the project (helmet in any file of a server, a `Content-Security-Policy` header set in server code, in
 `next.config` or a Next.js middleware, or in a host's headers file, a meta tag) and, when it finds one that does
 not name both, says so with the file and the line, before the yes and again at the end. A header set on one route
-is reported as "on some pages". Only a policy that is being set counts: text that merely looks like one (a list of
-example headers) does not, nor does `helmet()` with no word about a policy in a helmet older than version 4, which
+is reported as "on some pages". Only a policy that is being set for this website's own answers counts: text that merely looks like
+one (a list of example headers), or a table of header names in a tool that checks other websites, does not, nor does `helmet()` with no word about a policy in a helmet older than version 4, which
 sent none. A policy that restricts neither scripts nor frames (`frame-ancestors` alone) is not reported. It never changes the policy: add the two addresses there yourself.
 
 ### Replacing the agent
@@ -179,7 +185,8 @@ When nothing can be asked (a script, a coding assistant, CI), the installer neve
 - for the sign-in it prints an address that carries the code and opens no browser. A person still has to open it
   and approve. The same happens over SSH;
 - when several places fit, it prints them and changes nothing;
-- sign-in, payment and administrator pages are never changed, unless `--include-sensitive-pages` is given;
+- sign-in, payment and administrator pages are never changed, and neither is a layout that holds a sign-in form,
+  unless `--include-sensitive-pages` is given;
 - a change of more than 20 files is made only with `--allow-many-files`.
 
 ## Requirements

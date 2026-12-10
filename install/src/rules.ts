@@ -8,7 +8,7 @@ import {
     type RuleName, type SeparateProject,
 } from './project.ts';
 import { addScriptToPugBody, appendToPugPartial, countPugBodies, declaresPugBlocks, includesAtTheEndOfBody, pugExtendsTargets } from './pug.ts';
-import { whySensitive, whySensitiveByName } from './sensitive.ts';
+import { formInAFile, whySensitive, whySensitiveByName } from './sensitive.ts';
 
 /**
  * The five rules. Each one works out the change for a project and writes nothing: the result is the list of files
@@ -81,6 +81,13 @@ export type RulePlan =
          * may be that project. A person is asked before anything is changed here.
          */
         readonly websiteMayBe?: SeparateProject & { readonly templates: number };
+        /**
+         * Files in the plan that many pages share (a layout, a partial) and that hold a sign-in, payment or
+         * one-time code form themselves: a login box in the header of every page. Such a website's pages are
+         * ordinary pages, so the file is not left alone; the plan says what it holds, and a person is asked in so
+         * many words before the agent goes onto pages that show that form. Absent with `includeSensitivePages`.
+         */
+        readonly formsInSharedFiles?: readonly FormInASharedFile[];
     }
     /** Several places fit and the rule cannot tell which is right: a person chooses. */
     | { readonly kind: 'choose'; readonly what: string; readonly candidates: readonly string[] }
@@ -93,6 +100,23 @@ export interface SharedPlace {
     readonly of: number;
 }
 
+export interface FormInASharedFile {
+    readonly file: string;
+    readonly kind: 'layout' | 'partial';
+    /** "it has a password field". */
+    readonly why: string;
+    /** "a sign-in form". */
+    readonly form: string;
+}
+
+/** The shared files among `files` that hold a form themselves. */
+function formsIn(files: readonly string[], kind: FormInASharedFile['kind'], sourceOf: (file: string) => string | null | undefined): FormInASharedFile[] {
+    return files.flatMap((file) => {
+        const form = formInAFile(sourceOf(file) ?? '');
+        return form === null ? [] : [{ file, kind, ...form }];
+    });
+}
+
 export interface PlanOptions {
     /** Sign-in, payment and administrator pages are planned like any other page. */
     readonly includeSensitivePages?: boolean;
@@ -102,14 +126,19 @@ type SharedWithSensitive = Array<{ file: string; sensitive: string[]; of: number
 
 type SensitivePages = Array<{ path: string; why: string }>;
 
-/** Why a project in which every page is a sign-in, payment or administrator page gets no change. */
-function onlySensitivePages(pages: ReadonlyArray<{ readonly path: string; readonly why: string }>): string {
-    const named = pages.slice(0, 5).map((page) => `${page.path}: ${page.why}`).join('; ') + (pages.length > 5 ? `; and ${pages.length - 5} more` : '');
-    return `The only pages here are sign-in, payment or administrator pages (${named}), which the installer leaves alone. To add the line to them, run again with --include-sensitive-pages.`;
-}
-
 /** The reason a layout or a partial is left alone when it is theirs: more than half of the pages that use it are such pages. */
 const MOSTLY_SENSITIVE_PAGES = 'most of the pages that use it are sign-in, payment or administrator pages';
+
+/**
+ * Why a project gets no change when everything in it that could be changed is left alone. "The only pages here are
+ * sign-in pages" is said only when it is true: each of them is one by its own name or by what is in it. A layout
+ * left alone because of the pages that use it is not a page of that kind, and is not called one.
+ */
+function onlySensitivePages(pages: ReadonlyArray<{ readonly path: string; readonly why: string }>): string {
+    const named = pages.slice(0, 5).map((page) => `${page.path}: ${page.why}`).join('; ') + (pages.length > 5 ? `; and ${pages.length - 5} more` : '');
+    if (pages.some((page) => page.why === MOSTLY_SENSITIVE_PAGES)) return `Nothing here is left to change (${named}). To add the line all the same, run again with --include-sensitive-pages.`;
+    return `The only pages here are sign-in, payment or administrator pages (${named}), which the installer leaves alone. To add the line to them, run again with --include-sensitive-pages.`;
+}
 
 /** Where a person goes for a separate project, said in a sentence of its own: the installer for a kind it edits, otherwise nothing it can do. */
 function whereASeparateProjectGoes(project: SeparateProject): string {
@@ -363,7 +392,7 @@ function nextLayoutChange(folder: string, layout: string, source: string, values
  * it is (`app/layout`, `app/[locale]/layout`, a route group). An app whose route groups have a root layout each has
  * several: they are named, and a person says which.
  */
-function planNext(folder: string, values: InstallValues, chosen: readonly string[] | undefined): RulePlan {
+function planNext(folder: string, values: InstallValues, chosen: readonly string[] | undefined, options: PlanOptions): RulePlan {
     if (nextAppFolder(folder) === null) return { kind: 'does-not-apply', why: 'There is no app folder (app or src/app).' };
     const rootLayouts: Array<{ layout: string; source: string }> = [];
     for (const layout of nextLayouts(folder)) {
@@ -391,9 +420,12 @@ function planNext(folder: string, values: InstallValues, chosen: readonly string
         if (toEdit.length === 0) return { kind: 'does-not-apply', why: 'None of the root layouts was chosen.' };
     }
     const sensitiveScreens = sensitiveScreensOfNext(folder);
+    // A root layout that holds a sign-in form itself puts it on every page: said, and asked about.
+    const forms = options.includeSensitivePages ? [] : formsIn(toEdit, 'layout', (layout) => rootLayouts.find((root) => root.layout === layout)?.source);
     return {
         kind: 'changes', changes: toEdit.flatMap((layout) => editable.get(layout) ?? []), packageName: REACT_PACKAGE, leftOut, notPicked: [], separateProjects: [],
         ...(sensitiveScreens.length > 0 ? { sensitiveScreens } : {}),
+        ...(forms.length > 0 ? { formsInSharedFiles: forms } : {}),
     };
 }
 
@@ -454,6 +486,7 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
     const notPicked: Array<{ path: string; why: string }> = [];
     const sensitivePages: SensitivePages = [];
     const sharedWithSensitive: SharedWithSensitive = [];
+    const forms: FormInASharedFile[] = [];
     const isSensitive = (page: string) => !options.includeSensitivePages && whySensitive(page, sources.get(page) ?? null) !== null;
     for (const file of files) {
         const before = sources.get(file);
@@ -468,7 +501,12 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
         }
         const itsPages = pagesOf.get(file) ?? [];
         const sensitive = itsPages.filter(isSensitive);
-        const why = options.includeSensitivePages ? null : whySensitive(file, before) ?? (sensitive.length * 2 > itsPages.length ? MOSTLY_SENSITIVE_PAGES : null);
+        // A page that is a document itself is judged like any page. A document that other pages use (a layout) is
+        // left alone for its name or for the pages that use it, never for a form it holds: that form is on
+        // ordinary pages, and is said and asked about instead.
+        const isShared = !file.startsWith('src/pages/') || itsPages.some((page) => page !== file);
+        const mostly = sensitive.length * 2 > itsPages.length ? MOSTLY_SENSITIVE_PAGES : null;
+        const why = options.includeSensitivePages ? null : (isShared ? whySensitiveByName(file) : whySensitive(file, before)) ?? mostly;
         if (why !== null) {
             sensitivePages.push({ path: file, why });
             continue;
@@ -480,6 +518,7 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
         }
         changes.push({ path: file, before, after: result.text });
         if (sensitive.length > 0) sharedWithSensitive.push({ file, sensitive, of: itsPages.length });
+        if (isShared && !options.includeSensitivePages) forms.push(...formsIn([file], 'layout', () => before));
     }
     if (changes.length === 0) {
         if (leftOut.length === 0) return { kind: 'does-not-apply', why: sensitivePages.length > 0 ? onlySensitivePages(sensitivePages) : 'No file has a body tag of its own.' };
@@ -490,6 +529,7 @@ function planAstro(folder: string, values: InstallValues, options: PlanOptions):
         kind: 'changes', changes, packageName: null, leftOut, notPicked, separateProjects,
         ...(sensitivePages.length > 0 ? { sensitivePages } : {}),
         ...(sharedWithSensitive.length > 0 ? { sharedWithSensitive } : {}),
+        ...(forms.length > 0 ? { formsInSharedFiles: forms } : {}),
     };
 }
 
@@ -606,7 +646,10 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
     }
     const isSensitive = (template: string) => whyOf(template) !== null;
     const areMostlySensitive = (those: readonly string[]) => !includeSensitive && those.filter(isSensitive).length * 2 > those.length;
-    const whyOfLayout = (layout: string) => whyOf(layout) ?? (areMostlySensitive(pagesOfLayout.get(layout) ?? []) ? MOSTLY_SENSITIVE_PAGES : null);
+    // A layout is left alone for its name or for the pages that reach it, never for a form it holds: a login box in
+    // the header of every page does not make those pages sign-in pages. That form is said, and asked about.
+    const whyOfLayout = (layout: string) => (includeSensitive ? null : whySensitiveByName(layout) ?? (areMostlySensitive(pagesOfLayout.get(layout) ?? []) ? MOSTLY_SENSITIVE_PAGES : null));
+    const formsInShared = (files: readonly string[], kind: FormInASharedFile['kind']) => (includeSensitive ? [] : formsIn(files, kind, (file) => sources.get(file)));
     const whyOfDocument = (template: string) => (allLayouts.includes(template) ? whyOfLayout(template) : whyOf(template));
     const layouts = allLayouts.filter((layout) => whyOfLayout(layout) === null);
     const pages = allPages.filter((page) => !isSensitive(page));
@@ -675,8 +718,10 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
             }
             if (withNone.length > 0) otherPlaces.push({ partial: null, pages: withNone, canAdd: false });
             changes.sort((first, second) => first.path.localeCompare(second.path));
+            const forms = formsInShared(changes.map((change) => change.path), 'partial');
             return {
                 kind: 'changes', changes, packageName: null, leftOut: [], notPicked, separateProjects, sharedPlace: place, otherPlaces,
+                ...(forms.length > 0 ? { formsInSharedFiles: forms } : {}),
                 ...(sensitivePages.length > 0 ? { sensitivePages: sensitivePages.sort((first, second) => first.path.localeCompare(second.path)) } : {}),
                 ...(sharedWithSensitive.length > 0 ? { sharedWithSensitive } : {}),
                 ...websiteMayBe,
@@ -718,6 +763,7 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
         if (layoutsToEdit.length === 0 && !pages.some((page) => editable.has(page))) return { kind: 'does-not-apply', why: 'None of the layouts was chosen.' };
     }
     const toEdit = [...layoutsToEdit, ...pages.filter((page) => editable.has(page))].sort();
+    const formsOfLayouts = formsInShared(layoutsToEdit, 'layout');
     const sharedWithSensitive: SharedWithSensitive = layoutsToEdit.flatMap((layout) => {
         const sensitive = sensitiveOfLayout(layout);
         return sensitive.length > 0 ? [{ file: layout, sensitive, of: (pagesOfLayout.get(layout) ?? []).length }] : [];
@@ -733,6 +779,7 @@ function planExpressPug(folder: string, values: InstallValues, chosen: readonly 
         ...(sharedPlaceRefused ? { sharedPlaceRefused } : {}),
         ...(sensitiveDocuments.length > 0 ? { sensitivePages: sensitiveDocuments } : {}),
         ...(sharedWithSensitive.length > 0 ? { sharedWithSensitive } : {}),
+        ...(formsOfLayouts.length > 0 ? { formsInSharedFiles: formsOfLayouts } : {}),
         ...websiteMayBe,
     };
 }
@@ -745,7 +792,7 @@ export function planRule(rule: RuleName, folder: string, values: InstallValues, 
     switch (rule) {
         case 'html': return planHtml(folder, values, options);
         case 'react-vite': return planReactVite(folder, values);
-        case 'nextjs': return planNext(folder, values, chosen);
+        case 'nextjs': return planNext(folder, values, chosen, options);
         case 'astro': return planAstro(folder, values, options);
         case 'express-pug': return planExpressPug(folder, values, chosen, options);
     }

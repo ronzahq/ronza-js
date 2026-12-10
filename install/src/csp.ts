@@ -35,8 +35,12 @@ const TEST_FOLDERS = new Set(['test', 'tests', '__tests__', '__mocks__', 'spec',
  * a header's name in an article) says nothing about what the website sends. The ways a policy is set:
  *
  *   - a header named Content-Security-Policy handed to a call (`setHeader`, `res.set`, `res.header`,
- *     `headers.set`, `writeHead`, PHP's `header`), or written as a key of a list of headers in a server's code
- *     (`next.config`, a middleware, a worker);
+ *     `headers.set`, `writeHead`, PHP's `header`);
+ *   - in a server's code, the header's name as a key WITH a policy for a value (`'Content-Security-Policy':
+ *     "default-src 'self'"`); or with a value kept elsewhere, but then only inside what sets a response's headers
+ *     (`headers: { ... }`, `res.set({ ... })`), or beside a `value` in a framework's list of headers (`{ key:
+ *     'Content-Security-Policy', value: policy }` in `next.config`). The name alone, in a list or a table of header
+ *     names (a tool that checks other websites for it), sets nothing;
  *   - the same name anywhere in a file that is nothing but a host's or a server's headers (`_headers`,
  *     `netlify.toml`, `vercel.json`, nginx, Apache and Caddy files);
  *   - `<meta http-equiv="Content-Security-Policy">` in a page or a template;
@@ -47,10 +51,15 @@ const TEST_FOLDERS = new Set(['test', 'tests', '__tests__', '__mocks__', 'spec',
  */
 const HEADER_NAME = 'Content-Security-Policy(?!-Report-Only)';
 const HEADER_SET_BY_A_CALL = new RegExp(`(?:setHeader|writeHead|\\.set|\\.header|\\.append|\\bheader)\\s*\\(\\s*["'\`]${HEADER_NAME}`, 'i');
-const HEADER_AS_A_KEY = new RegExp(`["'\`]${HEADER_NAME}["'\`]\\s*:|\\bkey\\s*:\\s*["'\`]${HEADER_NAME}["'\`]`, 'i');
+const HEADER_AS_A_KEY = new RegExp(`["'\`]${HEADER_NAME}["'\`]\\s*:`, 'gi');
+const HEADER_AS_A_NAMED_KEY = new RegExp(`\\bkey\\s*:\\s*["'\`]${HEADER_NAME}["'\`]`, 'gi');
+/** What sets the headers of a response, just before a list of them: `headers: {`, `headers({`, `new Headers({`, `res.set({`, `writeHead(200, {`. */
+const SETS_RESPONSE_HEADERS = /\bheaders\s*[:(]|new Headers\s*\(|\.set\s*\(|setHeader|writeHead|\.header\s*\(/;
 const HEADER_IN_A_HEADERS_FILE = new RegExp(HEADER_NAME, 'i');
 const META_TAG = new RegExp(`http-?equiv\\s*=\\s*(?:\\{\\s*)?["'\`]?${HEADER_NAME}`, 'i');
 const HELMET_POLICY = /\bhelmet\.contentSecurityPolicy\s*\(|\bcontentSecurityPolicy\s*\(|\bcontentSecurityPolicy\s*:(?!\s*false\b)/;
+/** helmet's option and its call by its own name are helmet's only in a file that names helmet. */
+const NAMES_HELMET = /\bhelmet\b/i;
 const HELMET_ALONE = /\bhelmet\s*\(/;
 const HELMET_WITHOUT_POLICY = /contentSecurityPolicy\s*:\s*false/;
 /** Directives as helmet takes them, as keys of an object: the mark of a policy kept in a file of its own. */
@@ -110,14 +119,37 @@ function helmetRestricts(text: string, major: number | null): boolean {
     return RESTRICTING_DIRECTIVE.test(text) || addsItsOwn || !ANY_DIRECTIVE.test(text);
 }
 
+/** How much of the text before a key is read for what the list of headers belongs to, and how much after it for its value. */
+const BEFORE_A_KEY = 200;
+const LINES_OF_A_VALUE = 3;
+
+/**
+ * What the header's name as a key says, in a server's code: true when a policy that restricts scripts or frames is
+ * set there (or one whose text is kept elsewhere), false when nothing of the kind is: a policy that restricts
+ * neither, or no policy at all (a table of names).
+ */
+function headerAsAKeyRestricts(text: string): boolean {
+    for (const match of text.matchAll(HEADER_AS_A_KEY)) {
+        const value = text.slice(match.index + match[0].length).split('\n').slice(0, LINES_OF_A_VALUE).join('\n');
+        if (RESTRICTING_DIRECTIVE.test(value)) return true;
+        // No policy for a value: it is kept elsewhere, and counts only inside what sets a response's headers.
+        if (!ANY_DIRECTIVE.test(value) && SETS_RESPONSE_HEADERS.test(text.slice(Math.max(0, match.index - BEFORE_A_KEY), match.index))) return true;
+    }
+    for (const match of text.matchAll(HEADER_AS_A_NAMED_KEY)) {
+        // `{ key: 'Content-Security-Policy', value: ... }`: a framework's list of headers. Without a value beside it, a table.
+        const entry = text.slice(Math.max(0, match.index - 100), match.index + match[0].length + BEFORE_A_KEY);
+        if (/\bvalue\s*:/.test(entry) && (RESTRICTING_DIRECTIVE.test(text) || !ANY_DIRECTIVE.test(text))) return true;
+    }
+    return false;
+}
+
 function lineOfPolicy(text: string, fileName: string, major: () => number | null): { line: number; somePages: boolean } | null {
     const isAHeadersFile = HEADERS_FILE.test(fileName);
-    const headerIsSet = HEADER_SET_BY_A_CALL.test(text) || META_TAG.test(text)
-        || (isAHeadersFile && HEADER_IN_A_HEADERS_FILE.test(text))
-        || (SERVER_CODE.test(fileName) && HEADER_AS_A_KEY.test(text));
-    const usesHelmet = !isAHeadersFile && (HELMET_POLICY.test(text) || HELMET_ALONE.test(text));
+    const headerIsSet = HEADER_SET_BY_A_CALL.test(text) || META_TAG.test(text) || (isAHeadersFile && HEADER_IN_A_HEADERS_FILE.test(text));
+    const usesHelmet = !isAHeadersFile && NAMES_HELMET.test(text) && (HELMET_POLICY.test(text) || HELMET_ALONE.test(text));
     // A header whose value is in this file is judged by its directives; one whose value is kept elsewhere is reported.
     const restricts = (headerIsSet && (RESTRICTING_DIRECTIVE.test(text) || !ANY_DIRECTIVE.test(text)))
+        || (SERVER_CODE.test(fileName) && headerAsAKeyRestricts(text))
         || (usesHelmet && helmetRestricts(text, major()))
         || (SERVER_CODE.test(fileName) && HELMET_DIRECTIVE.test(text));
     if (!restricts) return null;
