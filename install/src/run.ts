@@ -13,6 +13,7 @@ import {
     RULE_TITLES, yarnMajorVersion,
     type GuideSlug, type PackageCommand, type RuleName,
 } from './project.ts';
+import { installedChannels, maskedKey, replacementChanges } from './replace.ts';
 import { planRule, type FileChange, type RulePlan } from './rules.ts';
 import { requestDeviceAuthorization, revokeToken, waitForToken, type Clock } from './sign-in.ts';
 import { isYes, printable, withoutControlCharacters, type Terminal } from './terminal.ts';
@@ -488,6 +489,93 @@ function whatIsLeft(
     }
 }
 
+/**
+ * The project has one agent installed and the person chose another: the new key is put in every place of the old
+ * one, after the change was shown and a yes. Nothing but the key changes, and the shape that is installed (the chat
+ * bubble or Center stage) is kept. Written with the same care as an install: the files are checked first, and every
+ * one is put back when a write fails or the run is stopped.
+ */
+async function replaceTheAgent(context: Context, accessToken: string, agent: AgentAnswer, oldKey: string, installedIn: readonly string[]): Promise<number> {
+    const { environment, folder } = context;
+    const { options, terminal } = environment;
+    const print = context.print;
+    const agentName = printable(agent.agent.name);
+    print(`This project has another agent installed (its key ends in …${oldKey.slice(-4)}).`);
+    print(`You chose: ${agentName}.`);
+
+    // The shape that is installed stays. So it must be on for the chosen agent, and --channel may not ask for another.
+    const channels = installedChannels(folder, installedIn, oldKey);
+    if (options.channel !== null && (channels.length !== 1 || channels[0] !== options.channel)) {
+        print(`Changing the channel is not part of a replacement: this project has ${channels.map((channel) => CHANNEL_NAMES[channel]).join(' and ')} installed, and --channel asks for ${CHANNEL_NAMES[options.channel]}. Run the command without --channel. Nothing was changed.`);
+        return EXIT_CODE.failed;
+    }
+    for (const channel of channels) {
+        const name = CHANNEL_NAMES[channel];
+        if (!agent.channels[channel].on) {
+            print(`This project has ${name} installed, and ${name} is switched off for ${agentName}. Switch it on in Ronza Chat, then run the command again. Nothing was changed.`);
+            print(troubleshootingAddress(context, 'channel_off'));
+            return EXIT_CODE.failed;
+        }
+        // What the server says about the chosen agent is checked as for an install, before its key is written anywhere.
+        const values = installValuesFromAgent(agent, channel, { pinned: context.pinned });
+        if (!values.ok) {
+            print(`${values.problem} Nothing was changed.`);
+            return EXIT_CODE.failed;
+        }
+    }
+
+    const changes = replacementChanges(folder, oldKey, agent.agent.publicKey);
+    if (changes.length === 0) {
+        print('The installer found no place where that key is written. Nothing was changed.');
+        return EXIT_CODE.failed;
+    }
+    print('');
+    print('The change:');
+    print('');
+    // The key that is there is not this person's to read in full: it is shown by its last four characters.
+    for (const change of changes) print(unifiedDiff(change.path, change.before, change.after).split(oldKey).join(maskedKey(oldKey)));
+    if (!options.yes) {
+        if (!terminal.interactive) {
+            print('Nothing was changed. To replace it, run the command again with --yes.');
+            return EXIT_CODE.failed;
+        }
+        if (!isYes(await terminal.ask('Replace it? (y/N) '))) {
+            print('Nothing was changed.');
+            return EXIT_CODE.failed;
+        }
+    }
+
+    // Written like an install: a signal from the first write to the last undoes all of it.
+    const { interruption } = context;
+    let undoFiles: (() => string[]) | null = null;
+    interruption.rollback = async () => {
+        const notPutBack = undoFiles?.() ?? [];
+        print(notPutBack.length === 0 ? 'Stopped. Every file was put back as it was.' : `Stopped. Could not put back: ${notPutBack.map(shown).join(', ')}.`);
+    };
+    const applied = applyChanges(folder, changes, environment.writeFile);
+    if (!applied.ok) {
+        interruption.rollback = null;
+        print(shown(applied.problem));
+        return EXIT_CODE.failed;
+    }
+    undoFiles = applied.undo;
+    await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+    });
+    if (interruption.requested) {
+        await interruption.done;
+        return EXIT_CODE.interrupted;
+    }
+    interruption.rollback = null;
+    const changedFiles = changes.map((change) => change.path);
+    print(`The agent was replaced in ${changedFiles.length} file${changedFiles.length === 1 ? '' : 's'}.`);
+
+    const outcome = await waitForTheAgent(context, accessToken, true);
+    if (outcome === 'interrupted') return EXIT_CODE.interrupted;
+    whatIsLeft(context, changedFiles, null, null);
+    return exitCodeOfWait(outcome);
+}
+
 function exitCodeOfWait(outcome: WaitOutcome): number {
     if (outcome === 'interrupted') return EXIT_CODE.interrupted;
     return outcome === 'refused' || outcome === 'failed' ? EXIT_CODE.failed : EXIT_CODE.done;
@@ -527,10 +615,12 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
     if (installedIn.length > 0) {
         const where = installedIn.slice(0, 5).map(shown).join(', ') + (installedIn.length > 5 ? ` and ${installedIn.length - 5} more` : '');
         print(`The agent is already installed in this project (${where}). Nothing was changed.`);
+        if (options.dryRun) print('To put another agent in its place, run the installer without --dry-run and choose that agent.');
+        else if (!options.wait) print('To put another agent in its place, run the installer without --no-wait and choose that agent.');
         if (!options.wait || options.dryRun) return EXIT_CODE.done;
-        // Nothing is left to change, so the sign-in has one use: to watch for the agent. It also says which agent
-        // the person means, and a project that holds another agent's key is not confirmed as that one.
-        const signInToWatch = 'The agent is already installed in this project. Sign in so the installer can check that it loads, or stop here with Ctrl+C.';
+        // The sign-in has two uses here: to watch for the agent that is installed, or, when the person chooses
+        // another agent in the browser, to put that one in its place.
+        const signInToWatch = 'The agent is already installed in this project. Sign in so the installer can check that it loads, or choose another agent there to put it in this one\'s place. Ctrl+C stops here.';
         return signedIn(context, signInToWatch, async (accessToken) => {
             const agent = await readAgent(environment.http, environment.clock, apiUrl, accessToken);
             if (!agent.ok) {
@@ -539,10 +629,12 @@ export async function runInstaller(environment: RunEnvironment): Promise<number>
             }
             const keysInTheProject = installedAgentKeys(folder, installedIn);
             const otherKey = keysInTheProject.find((key) => key !== agent.value.agent.publicKey);
-            if (otherKey !== undefined) {
-                print(`This project has a different agent installed (its key ends in …${otherKey.slice(-4)}) than the one you chose (${printable(agent.value.agent.name)}). Nothing was changed.`);
+            if (otherKey !== undefined && keysInTheProject.length > 1) {
+                // Two agents in one project: which of them the new one should replace is not for the installer to guess.
+                print(`This project has a different agent installed (its key ends in …${otherKey.slice(-4)}) than the one you chose (${printable(agent.value.agent.name)}). Nothing was changed. Remove one of them by hand first.`);
                 return EXIT_CODE.failed;
             }
+            if (otherKey !== undefined) return replaceTheAgent(context, accessToken, agent.value, otherKey, installedIn);
             if (keysInTheProject.length === 0) {
                 print(`The installer could not read the agent's key in this project's source, so it cannot tell whether it is ${printable(agent.value.agent.name)}, the agent you chose.`);
             }

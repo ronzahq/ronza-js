@@ -288,10 +288,15 @@ const PACKAGE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(
  * `@ronza.ai/` packages. Looks at the project's own source, at most 5,000 files and 8 folders deep.
  */
 export function findExistingInstall(folder: string): string[] {
-    return listFiles(folder, '.', { depth: 8, keep: (name) => SOURCE_FILE.test(name), atMost: 5000 }).filter((file) => {
+    return sourceFilesOf(folder).filter((file) => {
         const text = readText(path.join(folder, file));
         return text !== null && (INSTALL_ADDRESS.test(text) || PACKAGE_IMPORT.test(text));
     });
+}
+
+/** The project's own source files, as project paths: pages, templates, scripts and components. At most 5,000 files and 8 folders deep. */
+export function sourceFilesOf(folder: string): string[] {
+    return listFiles(folder, '.', { depth: 8, keep: (name) => SOURCE_FILE.test(name), atMost: 5000 });
 }
 
 const KEY_IN_AN_ADDRESS = /\/w\/(pk_[A-Za-z0-9_-]+)(?:\/center)?\.js/g;

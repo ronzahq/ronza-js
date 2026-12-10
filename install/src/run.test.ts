@@ -858,7 +858,7 @@ describe('waiting for the agent to load', () => {
         const before = snapshotOfFolder(folder);
         const outcome = await run(folder, [], { answers: [''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
-        expect(outcome.output).toContain('The agent is already installed in this project. Sign in so the installer can check that it loads, or stop here with Ctrl+C.');
+        expect(outcome.output).toContain('The agent is already installed in this project. Sign in so the installer can check that it loads, or choose another agent there to put it in this one\'s place. Ctrl+C stops here.');
         expect(outcome.output).not.toContain('to choose the agent');
         expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
         expect(snapshotOfFolder(folder)).toEqual(before);
@@ -872,61 +872,229 @@ describe('waiting for the agent to load', () => {
         write(folder, 'src/main.tsx', EXPECTED_AFTER['react-vite']['src/main.tsx']);
         const outcome = await run(folder, [], { interactive: false });
         expect(outcome.exitCode, outcome.output).toBe(0);
-        expect(outcome.output).toContain('The agent is already installed in this project. Sign in so the installer can check that it loads, or stop here with Ctrl+C.');
+        expect(outcome.output).toContain('The agent is already installed in this project. Sign in so the installer can check that it loads, or choose another agent there to put it in this one\'s place. Ctrl+C stops here.');
         expect(outcome.output).toContain(`${STAND_IN_VERIFICATION_ADDRESS}?code=${STAND_IN_USER_CODE}`);
         expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
     });
 });
 
-describe('an installed agent that is not the one chosen in the browser', () => {
-    const OTHER_KEY = 'pk_anotherAgent0000000000000000wXyZ';
+describe('replacing the agent that is installed with the one chosen in the browser', () => {
+    const OLD_KEY = 'pk_anotherAgent0000000000000000wXyZ';
 
-    async function expectADifferentAgent(folder: string): Promise<void> {
-        const before = snapshotOfFolder(folder);
-        const outcome = await run(folder, [], { answers: [''] });
-        expect(outcome.exitCode, outcome.output).toBe(1);
-        expect(outcome.output).toContain('This project has a different agent installed (its key ends in …wXyZ) than the one you chose (Mug helper). Nothing was changed.');
-        // Only the last four characters of the key that was found, and no watch for an agent that is not there.
-        expect(outcome.output).not.toContain(OTHER_KEY);
-        expect(outcome.output).not.toContain('Start your website');
-        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
-        expect(standIn.requestsTo('/v1/install/sightings')).toEqual([]);
-        expect(snapshotOfFolder(folder)).toEqual(before);
-        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+    /** A test project as the installer left it for another agent: every file it wrote, with that agent's key. */
+    function installedWithAnotherAgent(project: string, files: Record<string, string> = EXPECTED_AFTER[project]): string {
+        const folder = copyOfTestProject(project);
+        for (const [file, content] of Object.entries(files)) write(folder, file, content.split(TEST_KEY).join(OLD_KEY));
+        return folder;
     }
 
-    it('is told from the key in the install line', async () => {
+    function expectNothingOfTheSecrets(output: string): void {
+        // The key that was there is named by its last four characters only, and the token and the device code never.
+        expect(output).not.toContain(OLD_KEY);
+        expect(output).not.toContain(OLD_KEY.slice(3, -4));
+        expect(output).not.toContain(STAND_IN_TOKEN);
+        expect(output).not.toContain(STAND_IN_DEVICE_CODE);
+    }
+
+    for (const project of Object.keys(EXPECTED_AFTER)) {
+        it(`${project}: shows the change, asks, puts the new key in every place of the old one, and watches for the new agent`, async () => {
+            const folder = installedWithAnotherAgent(project);
+            const before = snapshotOfFolder(folder);
+            const outcome = await run(folder, [], { answers: ['', 'y'] });
+            expect(outcome.exitCode, outcome.output).toBe(0);
+            expect(outcome.output).toContain('This project has another agent installed (its key ends in …wXyZ).');
+            expect(outcome.output).toContain('You chose: Mug helper.');
+            expect(outcome.questions[1]).toBe('Replace it? (y/N) ');
+            // The diff comes before the question, with the old key masked and the new key whole.
+            const beforeTheQuestion = outcome.output.slice(0, outcome.output.indexOf('Replace it? (y/N) '));
+            // The files that hold the key: all the installer wrote, but the Next.js layout, which only names the component.
+            const withTheKey = Object.keys(EXPECTED_AFTER[project]).filter((file) => EXPECTED_AFTER[project][file].includes(TEST_KEY));
+            for (const file of withTheKey) expect(beforeTheQuestion).toContain(`+++ b/${file}`);
+            expect(beforeTheQuestion).toMatch(/^-.*pk_…wXyZ/m);
+            expect(beforeTheQuestion).toMatch(new RegExp(`^\\+.*${TEST_KEY}`, 'm'));
+
+            // Every file is what an install of the chosen agent writes, and nothing else changed.
+            const after = snapshotOfFolder(folder);
+            expect(after).toEqual({ ...before, ...EXPECTED_AFTER[project] });
+            // Only the key: with the keys taken out, each file is byte for byte what it was.
+            for (const file of Object.keys(EXPECTED_AFTER[project])) expect(after[file].split(TEST_KEY).join(OLD_KEY)).toBe(before[file]);
+
+            expect(outcome.output).toContain(`The agent was replaced in ${withTheKey.length} file${withTheKey.length === 1 ? '' : 's'}.`);
+            expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
+            expect(standIn.requestsTo('/v1/install/watch')).toHaveLength(1);
+            expect(standIn.requestsTo('/v1/install/watch')[0].headers.authorization).toBe(`Bearer ${STAND_IN_TOKEN}`);
+            expect(outcome.commands).toEqual([]);
+            expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+            expectNothingOfTheSecrets(outcome.output);
+        });
+    }
+
+    it('changes nothing on the line but the key: the address, its attributes and a script origin stay as they were', async () => {
         const folder = copyOfTestProject('html');
-        write(folder, 'index.html', EXPECTED_AFTER.html['index.html'].replace(TEST_KEY, OTHER_KEY));
-        await expectADifferentAgent(folder);
+        const odd = `<script   async data-cookieconsent="ignore" src="https://proxy.acme.example/w/${OLD_KEY}.js?ver=6.7.1" ></script>`;
+        write(folder, 'index.html', testProjectFile('html', 'index.html').replace('    </body>', `        ${odd}\n    </body>`));
+        write(folder, 'src/chat.jsx', `export const chat = <RonzaWidget agentKey='${OLD_KEY}' scriptOrigin="https://proxy.acme.example" context={{ plan: "Pro" }} />;\n`);
+        write(folder, 'src/settings.ts', `// The agent of this website.\nexport const settings = { agentKey: "${OLD_KEY}", other: "pk_${'x'.repeat(8)}" };\n`);
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--yes'], { interactive: false, env: { RONZA_API_URL: standIn.url } });
+        expect(outcome.exitCode, outcome.output).toBe(0);
+        const after = snapshotOfFolder(folder);
+        for (const file of ['index.html', 'src/chat.jsx', 'src/settings.ts']) {
+            expect(after[file], file).toBe(before[file].split(OLD_KEY).join(TEST_KEY));
+            expect(after[file]).not.toBe(before[file]);
+        }
+        expect(after['index.html']).toContain(odd.replace(OLD_KEY, TEST_KEY));
+        expect(outcome.output).toContain('The agent was replaced in 3 files.');
     });
 
-    it('is told from the agentKey in the source', async () => {
-        const react = copyOfTestProject('react-vite');
-        write(react, 'src/main.tsx', EXPECTED_AFTER['react-vite']['src/main.tsx'].replace(TEST_KEY, OTHER_KEY));
-        await expectADifferentAgent(react);
-    });
-
-    it('is told from the Center stage address in a template', async () => {
+    it('keeps Center stage where Center stage is installed', async () => {
+        standIn.script.agent = agentAnswer({ bubble: true, center: true });
         const pug = copyOfTestProject('express-pug');
-        write(pug, 'views/layout.pug', `${testProjectFile('express-pug', 'views/layout.pug')}        script(async src="https://cdn.ronza.ai/w/${OTHER_KEY}/center.js")\n`);
-        await expectADifferentAgent(pug);
+        write(pug, 'views/layout.pug', `${testProjectFile('express-pug', 'views/layout.pug')}        script(async src="https://cdn.ronza.ai/w/${OLD_KEY}/center.js")\n`);
+        const pugOutcome = await run(pug, ['--yes'], { interactive: false });
+        expect(pugOutcome.exitCode, pugOutcome.output).toBe(0);
+        expect(readFileSync(path.join(pug, 'views/layout.pug'), 'utf8')).toBe(`${testProjectFile('express-pug', 'views/layout.pug')}        script(async src="https://cdn.ronza.ai/w/${TEST_KEY}/center.js")\n`);
+
+        const react = installedWithAnotherAgent('react-vite', { 'src/main.tsx': EXPECTED_AFTER['react-vite']['src/main.tsx'].replace(' />\n    </StrictMode>', ' channel="center" />\n    </StrictMode>') });
+        const reactOutcome = await run(react, ['--yes'], { interactive: false });
+        expect(reactOutcome.exitCode, reactOutcome.output).toBe(0);
+        expect(readFileSync(path.join(react, 'src/main.tsx'), 'utf8')).toContain(`<RonzaWidget agentKey="${TEST_KEY}" channel="center" />`);
     });
 
-    it('is what a project with two different keys in it has, even when one of them is the chosen agent\'s', async () => {
+    it('changes nothing when the channel that is installed is switched off for the chosen agent', async () => {
+        standIn.script.agent = agentAnswer({ bubble: true, center: false });
+        const folder = copyOfTestProject('html');
+        write(folder, 'index.html', EXPECTED_AFTER.html['index.html'].replace(`${TEST_KEY}.js`, `${OLD_KEY}/center.js`));
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--yes'], { interactive: false });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('Center stage');
+        expect(outcome.output).toContain(`${standIn.url}/docs/install/troubleshooting#channel_off`);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+    });
+
+    it('changes nothing when --channel asks for another channel than the one installed', async () => {
+        standIn.script.agent = agentAnswer({ bubble: true, center: true });
+        const folder = installedWithAnotherAgent('html');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--yes', '--channel', 'center'], { interactive: false });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('Changing the channel is not part of a replacement');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        // The same channel named is no objection.
+        const same = await run(folder, ['--yes', '--channel', 'bubble'], { interactive: false });
+        expect(same.exitCode, same.output).toBe(0);
+    });
+
+    it('with no terminal and no --yes, prints the diff, says to run again with --yes, and changes nothing', async () => {
+        const folder = installedWithAnotherAgent('astro');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, [], { interactive: false });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('+++ b/src/layouts/Layout.astro');
+        expect(outcome.output).toContain('--yes');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+        expectNothingOfTheSecrets(outcome.output);
+    });
+
+    it('changes nothing on a no', async () => {
+        const folder = installedWithAnotherAgent('html');
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, [], { answers: ['', 'n'] });
+        expect(outcome.exitCode).toBe(1);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
+    });
+
+    it('puts every file back when a write fails', async () => {
+        const folder = installedWithAnotherAgent('html');
+        const before = snapshotOfFolder(folder);
+        let written = 0;
+        const outcome = await run(folder, ['--yes'], {
+            interactive: false,
+            writeFile(file, content) {
+                written += 1;
+                if (written === 3) throw new Error('ENOSPC: no space left on device');
+                writeFileSync(file, content);
+            },
+        });
+        expect(written).toBe(3);
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.output).toContain('Every file was put back as it was');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+    });
+
+    it('puts every file back when it is stopped by a signal during the writes', async () => {
+        const folder = installedWithAnotherAgent('nextjs');
+        const before = snapshotOfFolder(folder);
+        let signals = 0;
+        const outcome = await run(folder, ['--yes'], {
+            interactive: false,
+            onWrite(file, interrupt) {
+                if (file.endsWith('ronza-chat.tsx')) {
+                    signals += 1;
+                    setImmediate(() => void interrupt());
+                }
+            },
+        });
+        expect(signals).toBe(1);
+        expect(outcome.exitCode).toBe(130);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+    });
+
+    it('checks what the server says about the chosen agent as an install does, and writes nothing that fails the check', async () => {
+        standIn.script.agent = { ...agentAnswer(), channels: { bubble: { on: true, line: `<script async src="https://cdn.ronza.ai.example/w/${TEST_KEY}.js"></script>` }, center: { on: false, line: TEST_CENTER_LINE } } };
+        const folder = installedWithAnotherAgent('html');
+        const before = snapshotOfFolder(folder);
+        const pinned = await run(folder, ['--yes'], { interactive: false, defaultApi: true });
+        expect(pinned.exitCode).toBe(1);
+        expect(pinned.output).toContain('not on https://cdn.ronza.ai');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        standIn.script.agent = { ...agentAnswer(), agent: { id: 'a', name: 'Mug helper', publicKey: 'pk_"><script>' } };
+        const shape = await run(folder, ['--yes'], { interactive: false });
+        expect(shape.exitCode).toBe(1);
+        expect(snapshotOfFolder(folder)).toEqual(before);
+    });
+
+    it('does not replace when the project holds two different keys: one of them is to be removed by hand first', async () => {
         const folder = copyOfTestProject('html');
         write(folder, 'index.html', EXPECTED_AFTER.html['index.html']);
-        write(folder, 'about.html', EXPECTED_AFTER.html['about.html'].replace(TEST_KEY, OTHER_KEY));
-        await expectADifferentAgent(folder);
+        write(folder, 'about.html', EXPECTED_AFTER.html['about.html'].replace(TEST_KEY, OLD_KEY));
+        const before = snapshotOfFolder(folder);
+        const outcome = await run(folder, ['--yes'], { interactive: false });
+        expect(outcome.exitCode, outcome.output).toBe(1);
+        expect(outcome.output).toContain('This project has a different agent installed (its key ends in …wXyZ) than the one you chose (Mug helper). Nothing was changed. Remove one of them by hand first.');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+        expect(standIn.requestsTo('/v1/install/watch')).toEqual([]);
+        expect(standIn.revoked).toEqual([STAND_IN_TOKEN]);
+        expectNothingOfTheSecrets(outcome.output);
     });
 
     it('cannot be told when the key is not written in the source: the installer says so and watches', async () => {
         const folder = copyOfTestProject('react-vite');
         write(folder, 'src/main.tsx', EXPECTED_AFTER['react-vite']['src/main.tsx'].replace(`agentKey="${TEST_KEY}"`, 'agentKey={import.meta.env.VITE_RONZA_AGENT_KEY}'));
+        const before = snapshotOfFolder(folder);
         const outcome = await run(folder, [], { answers: [''] });
         expect(outcome.exitCode, outcome.output).toBe(0);
         expect(outcome.output).toContain('could not read the agent\'s key');
         expect(outcome.output).toContain('Seen on http://localhost:5173. The agent is installed.');
+        expect(snapshotOfFolder(folder)).toEqual(before);
+    });
+
+    it('a dry run says how to put another agent in its place, and signs in nowhere', async () => {
+        const outcome = await run(installedWithAnotherAgent('html'), ['--dry-run'], { interactive: false });
+        expect(outcome.exitCode).toBe(0);
+        expect(outcome.output).toContain('already installed');
+        expect(outcome.output).toContain('To put another agent in its place, run the installer without --dry-run and choose that agent.');
+        expect(standIn.requests).toEqual([]);
     });
 });
 

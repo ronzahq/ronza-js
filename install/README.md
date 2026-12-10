@@ -16,9 +16,9 @@ Guides for doing the same by hand: https://ronza.ai/docs/install
 1. Looks at the project in the current folder (or `--dir`).
 2. Checks git. With uncommitted changes, or outside a git repository, it lists what it found and asks
    "Do you want to continue anyway?".
-3. Recognises what the project is built with. If the agent is already there, it says so and changes nothing: the
-   sign-in is then only for checking that the agent loads, and it tells you if the project holds a different
-   agent than the one you pick.
+3. Recognises what the project is built with. If the agent is already there, it says so and adds nothing: the
+   sign-in is then for checking that the agent loads, or for putting another agent in its place (see "Replacing
+   the agent").
 4. Shows the change as a diff and asks for a yes. Your agent's key is written as `pk_…` at this point.
 5. Asks you to sign in to Ronza: it prints a one-time code and opens your browser, where you approve it and pick
    the agent. If the agent has both the chat bubble and Center stage switched on, it installs the chat bubble and
@@ -69,6 +69,20 @@ installer in that folder; a folder whose `package.json` only holds tooling is pa
 
 For any other project (Vue, Angular, Next.js with a pages folder, Nuxt, SvelteKit, Remix, React Router in
 framework mode, TanStack Start, Gatsby, Eleventy, Hugo, Jekyll and the rest) it changes nothing: it prints the address of the matching guide and a prompt for your coding assistant.
+
+### Replacing the agent
+
+Run the installer in a project that already has an agent, and choose another agent in the browser. The installer
+says which agent is installed (by the last four characters of its key) and which one you chose, shows the change
+as a diff, and asks "Replace it?". The change is the key and nothing else: wherever the old key is written in the
+project's source (the install line's address, an `agentKey`, a constant), the new key is written, and the rest of
+each line keeps its exact bytes. The shape that is installed is kept: Center stage stays Center stage. It must be
+switched on for the agent you chose, and `--channel` cannot change it here. No package is added or removed. If a
+write fails or you stop the run, every file is put back. Then the installer waits until the new agent is seen
+loading, as after an install.
+
+It does not replace anything when the project holds two different keys (remove one by hand first), or when the
+key is not written in the source (it comes from a setting): then it only checks that the agent loads.
 
 ### A website that changes pages without loading them again
 
